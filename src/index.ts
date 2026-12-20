@@ -2,8 +2,10 @@ import { serve } from '@hono/node-server';
 import dotenv from 'dotenv';
 import { createApp } from './app.js';
 import { loadAppConfig } from './config/loader.js';
+import { seedDefaultPricing } from './core/pricing.js';
 import { createDatabase } from './db/client.js';
 import { runMigrations } from './db/migrate.js';
+import { UsageQueue } from './db/usage-queue.js';
 import { createLogger } from './security/redaction.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10000;
@@ -16,14 +18,22 @@ function main(): void {
   const dbConn = createDatabase(config.env.DATABASE_PATH);
 
   let server: ReturnType<typeof serve>;
+  let usageQueue: UsageQueue | undefined;
   try {
     runMigrations(dbConn.db);
+    seedDefaultPricing(dbConn.db);
+    usageQueue = new UsageQueue({
+      db: dbConn.db,
+      sqlite: dbConn.sqlite,
+      logger,
+    });
 
     const app = createApp({
       db: dbConn.db,
       sqlite: dbConn.sqlite,
       config,
       logger,
+      usageQueue,
     });
 
     server = serve(
@@ -45,6 +55,11 @@ function main(): void {
     throw error;
   }
 
+  const closeResources = (): void => {
+    usageQueue?.stop();
+    dbConn.close();
+  };
+
   let shuttingDown = false;
   server.once('error', (error) => {
     if (shuttingDown) {
@@ -52,7 +67,7 @@ function main(): void {
     }
     shuttingDown = true;
     logger.error('server_error', { error });
-    dbConn.close();
+    closeResources();
     process.exit(1);
   });
 
@@ -65,7 +80,7 @@ function main(): void {
 
     const forceTimer = setTimeout(() => {
       logger.warn('server_shutdown_timeout', { signal, timeoutMs: SHUTDOWN_TIMEOUT_MS });
-      dbConn.close();
+      closeResources();
       process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS);
     forceTimer.unref();
@@ -75,7 +90,7 @@ function main(): void {
       if (error) {
         logger.error('server_shutdown_error', { signal, error });
       }
-      dbConn.close();
+      closeResources();
       logger.info('server_shutdown_completed', { signal });
       process.exit(error ? 1 : 0);
     });

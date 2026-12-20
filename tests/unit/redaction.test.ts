@@ -38,6 +38,19 @@ describe('redaction helpers', () => {
       'x-goog-api-key': REDACTED_VALUE,
       'x-request-id': 'req-123',
     });
+
+    const unifiedHeaders = new Headers({
+      api_key: 'secret-1',
+      'access-token': 'secret-2',
+      'x-api_key': 'secret-3',
+      'content-type': 'application/json',
+    });
+    expect(redactHeaders(unifiedHeaders)).toEqual({
+      api_key: REDACTED_VALUE,
+      'access-token': REDACTED_VALUE,
+      'x-api_key': REDACTED_VALUE,
+      'content-type': 'application/json',
+    });
   });
 
   it('redacts inline tokens, API keys, and query-string secrets in strings', () => {

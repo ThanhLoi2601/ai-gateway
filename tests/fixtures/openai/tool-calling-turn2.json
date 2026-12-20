@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-tool-002",
+  "object": "chat.completion",
+  "created": 1734000004,
+  "model": "gpt-4.1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "It is 28°C in Hanoi and 14:30 local time."
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 140,
+    "completion_tokens": 14,
+    "total_tokens": 154
+  }
+}

@@ -114,9 +114,7 @@ export function redactHeaders(
   if (headers instanceof Headers) {
     headers.forEach((value, key) => {
       const lowerKey = key.toLowerCase();
-      redacted[lowerKey] = SENSITIVE_HEADER_NAMES.has(lowerKey)
-        ? REDACTED_VALUE
-        : redactString(value);
+      redacted[lowerKey] = isSensitiveFieldName(lowerKey) ? REDACTED_VALUE : redactString(value);
     });
     return redacted;
   }
@@ -126,7 +124,7 @@ export function redactHeaders(
       continue;
     }
     const lowerKey = key.toLowerCase();
-    if (SENSITIVE_HEADER_NAMES.has(lowerKey) || isSensitiveFieldName(lowerKey)) {
+    if (isSensitiveFieldName(lowerKey)) {
       redacted[lowerKey] = REDACTED_VALUE;
     } else if (typeof value === 'string') {
       redacted[lowerKey] = redactString(value);

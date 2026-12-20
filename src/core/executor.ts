@@ -1,0 +1,815 @@
+import type { UpstreamAdapterRegistry } from '../adapters/upstream/registry.js';
+import type { GatewayConfig, ProviderType } from '../config/schema.js';
+import type { UsageQueue } from '../db/usage-queue.js';
+import type { AuthenticatedVirtualKey } from '../middleware/virtual-key-auth.js';
+import type { Logger } from '../security/redaction.js';
+import type {
+  CanonicalRequest,
+  CanonicalResponse,
+  CanonicalStreamEvent,
+  CanonicalUsage,
+} from './canonical.js';
+import { GatewayError, classifyRetryability, isClientAbortError } from './errors.js';
+import type { KeyPool } from './key-pool.js';
+import type { PricingService } from './pricing.js';
+import type { GatewayRouter } from './router.js';
+
+export interface ExecuteParams {
+  canonicalRequest: CanonicalRequest;
+  requestedModel: string;
+  virtualKey?: AuthenticatedVirtualKey;
+  signal: AbortSignal;
+}
+
+export interface NonStreamExecutionResult {
+  response: CanonicalResponse;
+  providerId: string;
+  resolvedModel: string;
+  credentialLabel: string;
+  fallbackCount: number;
+  latencyMs: number;
+}
+
+export interface StreamExecutionResult {
+  stream: AsyncIterable<CanonicalStreamEvent>;
+  providerId: string;
+  resolvedModel: string;
+  credentialLabel: string;
+  fallbackCount: number;
+}
+
+export interface GatewayExecutorOptions {
+  config: GatewayConfig;
+  router: GatewayRouter;
+  keyPool: KeyPool;
+  registry: UpstreamAdapterRegistry;
+  pricing: PricingService;
+  usageQueue: UsageQueue;
+  logger: Logger;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+}
+
+function createClientAbortError(providerId?: string, model?: string): GatewayError {
+  return new GatewayError({
+    message: 'Request aborted by client',
+    status: 499 as GatewayError['status'],
+    type: 'api_error',
+    code: 'client_aborted',
+    failureKind: 'client_abort',
+    providerId,
+    model,
+  });
+}
+
+function normalizeUnexpectedError(error: unknown, providerId: string, model: string): GatewayError {
+  if (error instanceof GatewayError) {
+    return error;
+  }
+  const message = error instanceof Error ? error.message : 'Unexpected upstream execution failure';
+  return new GatewayError({
+    message,
+    status: 502,
+    type: 'api_error',
+    code: 'upstream_execution_error',
+    failureKind: 'server_error',
+    providerId,
+    model,
+    cause: error,
+  });
+}
+
+function isFirstTokenEvent(event: CanonicalStreamEvent): boolean {
+  return (
+    event.type === 'text_delta' ||
+    event.type === 'reasoning_delta' ||
+    event.type === 'tool_call_start'
+  );
+}
+
+export class GatewayExecutor {
+  private readonly config: GatewayConfig;
+  private readonly router: GatewayRouter;
+  private readonly keyPool: KeyPool;
+  private readonly registry: UpstreamAdapterRegistry;
+  private readonly pricing: PricingService;
+  private readonly usageQueue: UsageQueue;
+  private readonly logger: Logger;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly now: () => number;
+
+  constructor(options: GatewayExecutorOptions) {
+    this.config = options.config;
+    this.router = options.router;
+    this.keyPool = options.keyPool;
+    this.registry = options.registry;
+    this.pricing = options.pricing;
+    this.usageQueue = options.usageQueue;
+    this.logger = options.logger;
+    this.fetchImpl = options.fetchImpl;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  async executeNonStream(params: ExecuteParams): Promise<NonStreamExecutionResult> {
+    const startedAtMs = this.now();
+    const route = this.resolveRouteOrRecord(params, false, startedAtMs);
+
+    let lastError: GatewayError | undefined;
+    let lastProviderId = route.targets[0]?.providerId ?? 'gateway';
+    let lastModel = route.targets[0]?.model ?? params.requestedModel;
+    let lastCredentialLabel: string | null = null;
+
+    for (let targetIndex = 0; targetIndex < route.targets.length; targetIndex += 1) {
+      const target = route.targets[targetIndex];
+      if (!target) {
+        continue;
+      }
+      const providerConfig = this.config.providers[target.providerId];
+      if (!providerConfig) {
+        continue;
+      }
+
+      const adapter = this.getAdapterOrRecord(
+        target.providerType,
+        target.providerId,
+        target.model,
+        params,
+        false,
+        startedAtMs,
+        targetIndex,
+      );
+
+      const triedLabels = new Set<string>();
+      let serverErrorRetries = 0;
+
+      while (true) {
+        if (params.signal.aborted) {
+          this.recordUsageSafe({
+            params,
+            providerId: target.providerId,
+            resolvedModel: target.model,
+            credentialLabel: lastCredentialLabel,
+            isStream: false,
+            statusCode: 499,
+            errorCode: 'client_aborted',
+            fallbackCount: targetIndex,
+            latencyMs: this.now() - startedAtMs,
+            ttftMs: null,
+          });
+          throw createClientAbortError(target.providerId, target.model);
+        }
+
+        const credential = this.keyPool.acquireKey(target.providerId, triedLabels);
+        if (!credential) {
+          lastProviderId = target.providerId;
+          lastModel = target.model;
+          if (!lastError) {
+            lastError = new GatewayError({
+              message: `No healthy API keys available for provider "${target.providerId}"`,
+              status: 503,
+              type: 'api_error',
+              code: 'no_available_keys',
+              failureKind: 'no_available_keys',
+              providerId: target.providerId,
+              model: target.model,
+            });
+          }
+          break;
+        }
+
+        triedLabels.add(credential.label);
+        lastProviderId = target.providerId;
+        lastModel = target.model;
+        lastCredentialLabel = credential.label;
+
+        const targetRequest: CanonicalRequest = {
+          ...params.canonicalRequest,
+          model: target.model,
+          stream: false,
+        };
+
+        try {
+          const response = await adapter.invoke(targetRequest, {
+            providerId: target.providerId,
+            providerConfig,
+            credential,
+            serverConfig: this.config.server,
+            signal: params.signal,
+            fetchImpl: this.fetchImpl,
+          });
+
+          const latencyMs = this.now() - startedAtMs;
+          this.keyPool.recordSuccess(target.providerId, credential.label);
+
+          const costUsd = this.pricing.calculateCost(
+            target.providerType,
+            target.model,
+            response.usage,
+          );
+          this.recordUsageSafe({
+            params,
+            providerId: target.providerId,
+            resolvedModel: target.model,
+            credentialLabel: credential.label,
+            isStream: false,
+            statusCode: 200,
+            fallbackCount: targetIndex,
+            latencyMs,
+            ttftMs: latencyMs,
+            usage: response.usage,
+            costUsd,
+          });
+
+          return {
+            response,
+            providerId: target.providerId,
+            resolvedModel: target.model,
+            credentialLabel: credential.label,
+            fallbackCount: targetIndex,
+            latencyMs,
+          };
+        } catch (error) {
+          const decision = classifyRetryability(error, params.signal);
+          if (decision.failureKind === 'client_abort') {
+            this.recordUsageSafe({
+              params,
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              isStream: false,
+              statusCode: 499,
+              errorCode: 'client_aborted',
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw createClientAbortError(target.providerId, target.model);
+          }
+
+          const gatewayError = normalizeUnexpectedError(error, target.providerId, target.model);
+          lastError = gatewayError;
+          this.updateKeyPoolOnError(
+            target.providerId,
+            credential.label,
+            gatewayError,
+            decision.failureKind,
+          );
+
+          if (!decision.retryable) {
+            this.recordUsageSafe({
+              params,
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              isStream: false,
+              statusCode: gatewayError.status,
+              errorCode: gatewayError.code,
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw gatewayError;
+          }
+
+          this.logger.warn('upstream_attempt_failed_retrying', {
+            requestId: params.canonicalRequest.requestId,
+            providerId: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            failureKind: decision.failureKind,
+            statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+            fallbackCount: targetIndex,
+          });
+
+          if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
+            if (serverErrorRetries >= decision.maxSameProviderRetries) {
+              break;
+            }
+            serverErrorRetries += 1;
+          }
+        }
+      }
+    }
+
+    const finalError = this.buildExhaustedError(lastError, route.targets.length);
+    this.recordUsageSafe({
+      params,
+      providerId: lastProviderId,
+      resolvedModel: lastModel,
+      credentialLabel: lastCredentialLabel,
+      isStream: false,
+      statusCode: finalError.status,
+      errorCode: finalError.code,
+      fallbackCount: Math.max(0, route.targets.length - 1),
+      latencyMs: this.now() - startedAtMs,
+      ttftMs: null,
+    });
+    throw finalError;
+  }
+
+  async executeStream(params: ExecuteParams): Promise<StreamExecutionResult> {
+    const startedAtMs = this.now();
+    const route = this.resolveRouteOrRecord(params, true, startedAtMs);
+
+    let lastError: GatewayError | undefined;
+    let lastProviderId = route.targets[0]?.providerId ?? 'gateway';
+    let lastModel = route.targets[0]?.model ?? params.requestedModel;
+    let lastCredentialLabel: string | null = null;
+
+    for (let targetIndex = 0; targetIndex < route.targets.length; targetIndex += 1) {
+      const target = route.targets[targetIndex];
+      if (!target) {
+        continue;
+      }
+      const providerConfig = this.config.providers[target.providerId];
+      if (!providerConfig) {
+        continue;
+      }
+
+      const adapter = this.getAdapterOrRecord(
+        target.providerType,
+        target.providerId,
+        target.model,
+        params,
+        true,
+        startedAtMs,
+        targetIndex,
+      );
+
+      const triedLabels = new Set<string>();
+      let serverErrorRetries = 0;
+
+      while (true) {
+        if (params.signal.aborted) {
+          this.recordUsageSafe({
+            params,
+            providerId: target.providerId,
+            resolvedModel: target.model,
+            credentialLabel: lastCredentialLabel,
+            isStream: true,
+            statusCode: 499,
+            errorCode: 'client_aborted',
+            fallbackCount: targetIndex,
+            latencyMs: this.now() - startedAtMs,
+            ttftMs: null,
+          });
+          throw createClientAbortError(target.providerId, target.model);
+        }
+
+        const credential = this.keyPool.acquireKey(target.providerId, triedLabels);
+        if (!credential) {
+          lastProviderId = target.providerId;
+          lastModel = target.model;
+          if (!lastError) {
+            lastError = new GatewayError({
+              message: `No healthy API keys available for provider "${target.providerId}"`,
+              status: 503,
+              type: 'api_error',
+              code: 'no_available_keys',
+              failureKind: 'no_available_keys',
+              providerId: target.providerId,
+              model: target.model,
+            });
+          }
+          break;
+        }
+
+        triedLabels.add(credential.label);
+        lastProviderId = target.providerId;
+        lastModel = target.model;
+        lastCredentialLabel = credential.label;
+
+        const targetRequest: CanonicalRequest = {
+          ...params.canonicalRequest,
+          model: target.model,
+          stream: true,
+        };
+
+        let iterator: AsyncIterator<CanonicalStreamEvent> | undefined;
+        let firstEvent: CanonicalStreamEvent;
+
+        try {
+          const rawStream = await adapter.invokeStream(targetRequest, {
+            providerId: target.providerId,
+            providerConfig,
+            credential,
+            serverConfig: this.config.server,
+            signal: params.signal,
+            fetchImpl: this.fetchImpl,
+          });
+
+          iterator = rawStream[Symbol.asyncIterator]();
+          const first = await iterator.next();
+
+          if (first.done) {
+            throw new GatewayError({
+              message: 'Upstream closed stream before emitting any events',
+              status: 502,
+              type: 'api_error',
+              code: 'upstream_empty_stream',
+              failureKind: 'server_error',
+              providerId: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+            });
+          }
+
+          if (first.value.type === 'error') {
+            throw new GatewayError({
+              message: first.value.message,
+              status: 502,
+              type: 'api_error',
+              code: first.value.code,
+              failureKind: 'server_error',
+              providerId: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+            });
+          }
+
+          firstEvent = first.value;
+        } catch (error) {
+          if (iterator) {
+            try {
+              await iterator.return?.();
+            } catch {
+              // Ignore teardown errors during pre-first-byte retry.
+            }
+          }
+
+          const decision = classifyRetryability(error, params.signal);
+          if (decision.failureKind === 'client_abort') {
+            this.recordUsageSafe({
+              params,
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              isStream: true,
+              statusCode: 499,
+              errorCode: 'client_aborted',
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw createClientAbortError(target.providerId, target.model);
+          }
+
+          const gatewayError = normalizeUnexpectedError(error, target.providerId, target.model);
+          lastError = gatewayError;
+          this.updateKeyPoolOnError(
+            target.providerId,
+            credential.label,
+            gatewayError,
+            decision.failureKind,
+          );
+
+          if (!decision.retryable) {
+            this.recordUsageSafe({
+              params,
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              isStream: true,
+              statusCode: gatewayError.status,
+              errorCode: gatewayError.code,
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw gatewayError;
+          }
+
+          this.logger.warn('upstream_stream_pre_first_byte_failed', {
+            requestId: params.canonicalRequest.requestId,
+            providerId: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            failureKind: decision.failureKind,
+            statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+            fallbackCount: targetIndex,
+          });
+
+          if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
+            if (serverErrorRetries >= decision.maxSameProviderRetries) {
+              break;
+            }
+            serverErrorRetries += 1;
+          }
+          continue;
+        }
+
+        // First-byte boundary crossed: NEVER retry or fallback past this point.
+        const firstEventAtMs = this.now();
+        const committedIterator = iterator;
+        const committedProviderId = target.providerId;
+        const committedProviderType = target.providerType;
+        const committedModel = target.model;
+        const committedLabel = credential.label;
+        const committedFallbackCount = targetIndex;
+
+        const wrappedStream = this.wrapCommittedStream({
+          iterator: committedIterator,
+          firstEvent,
+          firstEventAtMs,
+          startedAtMs,
+          providerId: committedProviderId,
+          providerType: committedProviderType,
+          resolvedModel: committedModel,
+          credentialLabel: committedLabel,
+          fallbackCount: committedFallbackCount,
+          params,
+        });
+
+        return {
+          stream: wrappedStream,
+          providerId: committedProviderId,
+          resolvedModel: committedModel,
+          credentialLabel: committedLabel,
+          fallbackCount: committedFallbackCount,
+        };
+      }
+    }
+
+    const finalError = this.buildExhaustedError(lastError, route.targets.length);
+    this.recordUsageSafe({
+      params,
+      providerId: lastProviderId,
+      resolvedModel: lastModel,
+      credentialLabel: lastCredentialLabel,
+      isStream: true,
+      statusCode: finalError.status,
+      errorCode: finalError.code,
+      fallbackCount: Math.max(0, route.targets.length - 1),
+      latencyMs: this.now() - startedAtMs,
+      ttftMs: null,
+    });
+    throw finalError;
+  }
+
+  private async *wrapCommittedStream(args: {
+    iterator: AsyncIterator<CanonicalStreamEvent>;
+    firstEvent: CanonicalStreamEvent;
+    firstEventAtMs: number;
+    startedAtMs: number;
+    providerId: string;
+    providerType: ProviderType;
+    resolvedModel: string;
+    credentialLabel: string;
+    fallbackCount: number;
+    params: ExecuteParams;
+  }): AsyncIterable<CanonicalStreamEvent> {
+    let firstTokenAtMs: number | undefined;
+    let latestUsage: CanonicalUsage | undefined;
+    let statusCode = 200;
+    let errorCode: string | null = null;
+    let completedCleanly = false;
+
+    const observeEvent = (event: CanonicalStreamEvent, timestampMs: number): void => {
+      if (firstTokenAtMs === undefined && isFirstTokenEvent(event)) {
+        firstTokenAtMs = timestampMs;
+      }
+      if (event.type === 'usage') {
+        latestUsage = event.usage;
+      }
+      if (event.type === 'error') {
+        statusCode = 502;
+        errorCode = event.code;
+      }
+    };
+
+    try {
+      observeEvent(args.firstEvent, args.firstEventAtMs);
+      yield args.firstEvent;
+
+      while (true) {
+        if (args.params.signal.aborted) {
+          statusCode = 499;
+          errorCode = 'client_aborted';
+          return;
+        }
+
+        const step = await args.iterator.next();
+        if (step.done) {
+          if (errorCode === null) {
+            completedCleanly = true;
+          }
+          return;
+        }
+
+        observeEvent(step.value, this.now());
+        yield step.value;
+      }
+    } catch (error) {
+      if (isClientAbortError(error, args.params.signal)) {
+        statusCode = 499;
+        errorCode = 'client_aborted';
+        return;
+      }
+
+      const gatewayError = normalizeUnexpectedError(error, args.providerId, args.resolvedModel);
+      statusCode = gatewayError.status;
+      errorCode = gatewayError.code;
+      const decision = classifyRetryability(gatewayError, args.params.signal);
+      this.updateKeyPoolOnError(
+        args.providerId,
+        args.credentialLabel,
+        gatewayError,
+        decision.failureKind,
+      );
+
+      this.logger.warn('upstream_stream_post_first_byte_error', {
+        requestId: args.params.canonicalRequest.requestId,
+        providerId: args.providerId,
+        model: args.resolvedModel,
+        credentialLabel: args.credentialLabel,
+        errorCode: gatewayError.code,
+      });
+
+      yield {
+        type: 'error',
+        code: gatewayError.code,
+        message: gatewayError.message,
+      };
+    } finally {
+      try {
+        await args.iterator.return?.();
+      } catch {
+        // Ignore teardown errors when stream closes or client cancels.
+      }
+
+      if (completedCleanly && !args.params.signal.aborted && errorCode === null) {
+        this.keyPool.recordSuccess(args.providerId, args.credentialLabel);
+      }
+
+      const latencyMs = this.now() - args.startedAtMs;
+      const ttftMs = (firstTokenAtMs ?? args.firstEventAtMs) - args.startedAtMs;
+      const costUsd = latestUsage
+        ? this.pricing.calculateCost(args.providerType, args.resolvedModel, latestUsage)
+        : 0;
+
+      if (args.params.signal.aborted && errorCode === null) {
+        statusCode = 499;
+        errorCode = 'client_aborted';
+      }
+
+      this.recordUsageSafe({
+        params: args.params,
+        providerId: args.providerId,
+        resolvedModel: args.resolvedModel,
+        credentialLabel: args.credentialLabel,
+        isStream: true,
+        statusCode,
+        errorCode,
+        fallbackCount: args.fallbackCount,
+        latencyMs,
+        ttftMs,
+        usage: latestUsage,
+        costUsd,
+      });
+    }
+  }
+
+  private resolveRouteOrRecord(params: ExecuteParams, isStream: boolean, startedAtMs: number) {
+    try {
+      return this.router.resolveRoute(params.requestedModel, params.virtualKey);
+    } catch (error) {
+      const gatewayError =
+        error instanceof GatewayError
+          ? error
+          : normalizeUnexpectedError(error, 'gateway', params.requestedModel);
+      this.recordUsageSafe({
+        params,
+        providerId: 'gateway',
+        resolvedModel: params.requestedModel,
+        credentialLabel: null,
+        isStream,
+        statusCode: gatewayError.status,
+        errorCode: gatewayError.code,
+        fallbackCount: 0,
+        latencyMs: this.now() - startedAtMs,
+        ttftMs: null,
+      });
+      throw gatewayError;
+    }
+  }
+
+  private getAdapterOrRecord(
+    providerType: ProviderType,
+    providerId: string,
+    model: string,
+    params: ExecuteParams,
+    isStream: boolean,
+    startedAtMs: number,
+    fallbackCount: number,
+  ) {
+    try {
+      return this.registry.get(providerType);
+    } catch (error) {
+      const gatewayError =
+        error instanceof GatewayError ? error : normalizeUnexpectedError(error, providerId, model);
+      this.recordUsageSafe({
+        params,
+        providerId,
+        resolvedModel: model,
+        credentialLabel: null,
+        isStream,
+        statusCode: gatewayError.status,
+        errorCode: gatewayError.code,
+        fallbackCount,
+        latencyMs: this.now() - startedAtMs,
+        ttftMs: null,
+      });
+      throw gatewayError;
+    }
+  }
+
+  private updateKeyPoolOnError(
+    providerId: string,
+    credentialLabel: string,
+    error: GatewayError,
+    failureKind: string,
+  ): void {
+    if (failureKind === 'rate_limit') {
+      this.keyPool.recordRateLimit(providerId, credentialLabel, error.retryAfterMs);
+    } else if (failureKind === 'auth_error') {
+      this.keyPool.recordAuthError(providerId, credentialLabel, error.upstreamStatus);
+    } else if (failureKind === 'server_error' || failureKind === 'timeout') {
+      this.keyPool.recordServerError(providerId, credentialLabel);
+    }
+  }
+
+  private buildExhaustedError(
+    lastError: GatewayError | undefined,
+    targetCount: number,
+  ): GatewayError {
+    if (lastError?.failureKind === 'rate_limit') {
+      return new GatewayError({
+        message: 'Upstream provider rate limited after all fallback targets failed',
+        status: 429,
+        type: 'rate_limit_error',
+        code: 'upstream_rate_limited',
+        failureKind: 'rate_limit',
+        retryAfterMs: lastError.retryAfterMs,
+        providerId: lastError.providerId,
+        model: lastError.model,
+        upstreamStatus: lastError.upstreamStatus,
+        cause: lastError,
+      });
+    }
+
+    if (lastError) {
+      return lastError;
+    }
+
+    return new GatewayError({
+      message:
+        targetCount === 0
+          ? 'No upstream targets available for requested model'
+          : 'No healthy upstream keys available for requested model',
+      status: 503,
+      type: 'api_error',
+      code: 'no_available_keys',
+      failureKind: 'no_available_keys',
+    });
+  }
+
+  private recordUsageSafe(input: {
+    params: ExecuteParams;
+    providerId: string;
+    resolvedModel: string;
+    credentialLabel: string | null;
+    isStream: boolean;
+    statusCode: number;
+    errorCode?: string | null;
+    fallbackCount: number;
+    latencyMs: number;
+    ttftMs: number | null;
+    usage?: CanonicalUsage;
+    costUsd?: number;
+  }): void {
+    const virtualKey = input.params.virtualKey;
+    if (!virtualKey) {
+      return;
+    }
+
+    this.usageQueue.enqueue({
+      requestId: input.params.canonicalRequest.requestId,
+      virtualKeyId: virtualKey.id,
+      requestedModel: input.params.requestedModel,
+      resolvedProvider: input.providerId,
+      resolvedModel: input.resolvedModel,
+      credentialLabel: input.credentialLabel,
+      isStream: input.isStream,
+      statusCode: input.statusCode,
+      errorCode: input.errorCode ?? null,
+      fallbackCount: input.fallbackCount,
+      latencyMs: input.latencyMs,
+      ttftMs: input.ttftMs,
+      inputTokens: input.usage?.inputTokens ?? 0,
+      outputTokens: input.usage?.outputTokens ?? 0,
+      cacheReadTokens: input.usage?.cacheReadTokens ?? 0,
+      cacheWriteTokens: input.usage?.cacheWriteTokens ?? 0,
+      costUsd: input.costUsd ?? 0,
+    });
+  }
+}

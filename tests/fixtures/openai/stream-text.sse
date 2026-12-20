@@ -1,0 +1,14 @@
+: keep-alive
+
+data: {"id":"chatcmpl-stream-001","object":"chat.completion.chunk","created":1734000001,"model":"gpt-4.1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Thinking..."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-stream-001","object":"chat.completion.chunk","created":1734000001,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"Xin chào "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-stream-001","object":"chat.completion.chunk","created":1734000001,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"thế giới 🚀!"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-stream-001","object":"chat.completion.chunk","created":1734000001,"model":"gpt-4.1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"chatcmpl-stream-001","object":"chat.completion.chunk","created":1734000001,"model":"gpt-4.1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":18,"total_tokens":118,"prompt_tokens_details":{"cached_tokens":20},"completion_tokens_details":{"reasoning_tokens":5}}}
+
+data: [DONE]
+

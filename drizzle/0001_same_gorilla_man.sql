@@ -1,0 +1,2 @@
+CREATE UNIQUE INDEX `uq_model_pricing_type_pattern` ON `model_pricing` (`provider_type`,`model_pattern`);--> statement-breakpoint
+CREATE UNIQUE INDEX `uq_provider_credentials_provider_label` ON `provider_credentials` (`provider_id`,`label`);

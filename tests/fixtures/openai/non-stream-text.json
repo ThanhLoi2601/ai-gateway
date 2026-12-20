@@ -1,0 +1,28 @@
+{
+  "id": "chatcmpl-text-001",
+  "object": "chat.completion",
+  "created": 1734000000,
+  "model": "gpt-4.1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "reasoning_content": "The user asked for a brief greeting in Vietnamese.",
+        "content": "Xin chào! Tôi có thể giúp gì cho bạn hôm nay?"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 120,
+    "completion_tokens": 25,
+    "total_tokens": 145,
+    "prompt_tokens_details": {
+      "cached_tokens": 40
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 10
+    }
+  }
+}

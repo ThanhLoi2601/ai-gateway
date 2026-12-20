@@ -1,0 +1,551 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  parseOpenAIChatRequest,
+  serializeOpenAIChatResponse,
+  serializeOpenAIChatStream,
+} from '../../src/adapters/inbound/openai-chat.js';
+import { OpenAIUpstreamAdapter } from '../../src/adapters/upstream/openai.js';
+import type { ProviderConfig } from '../../src/config/schema.js';
+import type { CanonicalStreamEvent } from '../../src/core/canonical.js';
+import {
+  GatewayError,
+  classifyRetryability,
+  parseRetryAfterMs,
+  toOpenAIErrorPayload,
+} from '../../src/core/errors.js';
+
+const FIXTURES_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../fixtures/openai',
+);
+
+function readFixture(name: string): string {
+  return readFileSync(path.join(FIXTURES_DIR, name), 'utf8');
+}
+
+function makeByteSplitStream(text: string, chunkSizes: number[]): ReadableStream<Uint8Array> {
+  const bytes = new TextEncoder().encode(text);
+  let offset = 0;
+  let sizeIdx = 0;
+
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.byteLength) {
+        controller.close();
+        return;
+      }
+      const size = chunkSizes[sizeIdx % chunkSizes.length] ?? 7;
+      sizeIdx += 1;
+      const slice = bytes.subarray(offset, offset + size);
+      offset += slice.byteLength;
+      controller.enqueue(slice);
+    },
+  });
+}
+
+const DEFAULT_SERVER_CONFIG = {
+  requestTimeoutMs: 10000,
+  connectTimeoutMs: 5000,
+  defaultMaxTokens: 4096,
+};
+
+const OPENAI_PROVIDER: ProviderConfig = {
+  type: 'openai',
+  baseUrl: 'https://api.openai.com/v1',
+  supportsStreamIncludeUsage: true,
+  defaultHeaders: {
+    'HTTP-Referer': 'https://example.local',
+    'X-Title': 'ai-gateway-test',
+  },
+  keys: [{ label: 'primary', apiKey: 'sk-test-openai-secret-1234567890' }],
+};
+
+describe('OpenAI inbound & upstream adapters (golden fixtures)', () => {
+  const adapter = new OpenAIUpstreamAdapter();
+
+  it('1. handles non-stream text request/response with reasoning, cache tokens, and header auth', async () => {
+    const fixtureText = readFixture('non-stream-text.json');
+    let capturedUrl = '';
+    let capturedHeaders = new Headers();
+    let capturedBody: Record<string, unknown> = {};
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedHeaders = new Headers(init?.headers);
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(fixtureText, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const parsed = parseOpenAIChatRequest(
+      {
+        model: 'gpt-4.1',
+        messages: [
+          { role: 'developer', content: 'Be helpful.' },
+          { role: 'user', content: 'Say hi in Vietnamese.' },
+        ],
+        temperature: 0.5,
+        max_completion_tokens: 256,
+        stop: 'END',
+      },
+      'req-text-1',
+    );
+
+    expect(parsed.canonicalRequest.messages[0]?.role).toBe('system');
+    expect(parsed.canonicalRequest.maxTokens).toBe(256);
+    expect(parsed.canonicalRequest.stopSequences).toEqual(['END']);
+
+    const canonicalResponse = await adapter.invoke(parsed.canonicalRequest, {
+      providerId: 'openai',
+      providerConfig: OPENAI_PROVIDER,
+      credential: { label: 'primary', apiKey: 'sk-test-openai-secret-1234567890' },
+      serverConfig: DEFAULT_SERVER_CONFIG,
+      signal: new AbortController().signal,
+      fetchImpl: mockFetch,
+    });
+
+    expect(capturedUrl).toBe('https://api.openai.com/v1/chat/completions');
+    expect(capturedUrl).not.toContain('sk-test-openai-secret');
+    expect(capturedHeaders.get('authorization')).toBe('Bearer sk-test-openai-secret-1234567890');
+    expect(capturedHeaders.get('http-referer')).toBe('https://example.local');
+    expect(capturedHeaders.get('x-title')).toBe('ai-gateway-test');
+    expect(capturedBody.stream).toBe(false);
+    expect(capturedBody.stream_options).toBeUndefined();
+
+    expect(canonicalResponse.id).toBe('chatcmpl-text-001');
+    expect(canonicalResponse.finishReason).toBe('stop');
+    expect(canonicalResponse.content).toEqual([
+      { type: 'thinking', thinking: 'The user asked for a brief greeting in Vietnamese.' },
+      { type: 'text', text: 'Xin chào! Tôi có thể giúp gì cho bạn hôm nay?' },
+    ]);
+    expect(canonicalResponse.usage).toEqual({
+      inputTokens: 120,
+      outputTokens: 25,
+      cacheReadTokens: 40,
+      reasoningTokens: 10,
+    });
+
+    const serialized = serializeOpenAIChatResponse(canonicalResponse, 'smart');
+    expect(serialized.model).toBe('smart');
+    expect(serialized.object).toBe('chat.completion');
+    const choices = serialized.choices as Array<{
+      message: { role: string; content: string; reasoning_content: string };
+      finish_reason: string;
+    }>;
+    expect(choices[0]?.message.content).toBe('Xin chào! Tôi có thể giúp gì cho bạn hôm nay?');
+    expect(choices[0]?.message.reasoning_content).toBe(
+      'The user asked for a brief greeting in Vietnamese.',
+    );
+    expect(choices[0]?.finish_reason).toBe('stop');
+    expect(serialized.usage).toEqual({
+      prompt_tokens: 120,
+      completion_tokens: 25,
+      total_tokens: 145,
+      prompt_tokens_details: { cached_tokens: 40 },
+      completion_tokens_details: { reasoning_tokens: 10 },
+    });
+  });
+
+  it('2. streams SSE text + reasoning + usage across mid-line and mid-UTF-8 byte splits and respects supportsStreamIncludeUsage', async () => {
+    const sseFixture = readFixture('stream-text.sse');
+    const sentBodies: Array<Record<string, unknown>> = [];
+
+    const mockFetch: typeof fetch = async (_input, init) => {
+      sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      // 1-byte and 3-byte splits force UTF-8 multibyte chars ("à", "ế", "🚀") and lines to split mid-sequence.
+      return new Response(makeByteSplitStream(sseFixture, [1, 2, 3, 5, 1]), {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const parsed = parseOpenAIChatRequest(
+      {
+        model: 'gpt-4.1',
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: 'user', content: 'Stream Vietnamese with emoji' }],
+      },
+      'req-stream-1',
+    );
+
+    const stream = await adapter.invokeStream(parsed.canonicalRequest, {
+      providerId: 'openai',
+      providerConfig: OPENAI_PROVIDER,
+      credential: { label: 'primary', apiKey: 'sk-test-openai-secret-1234567890' },
+      serverConfig: DEFAULT_SERVER_CONFIG,
+      signal: new AbortController().signal,
+      fetchImpl: mockFetch,
+    });
+
+    expect(sentBodies[0]?.stream_options).toEqual({ include_usage: true });
+
+    const events: CanonicalStreamEvent[] = [];
+    const sseOutput: string[] = [];
+    for await (const chunk of serializeOpenAIChatStream(
+      (async function* () {
+        for await (const event of stream) {
+          events.push(event);
+          yield event;
+        }
+      })(),
+      {
+        requestId: 'req-stream-1',
+        model: 'smart',
+        includeUsage: parsed.includeUsage,
+        created: 100,
+      },
+    )) {
+      sseOutput.push(chunk);
+    }
+
+    const joinedText = events
+      .filter((e): e is Extract<CanonicalStreamEvent, { type: 'text_delta' }> => {
+        return e.type === 'text_delta';
+      })
+      .map((e) => e.text)
+      .join('');
+    expect(joinedText).toBe('Xin chào thế giới 🚀!');
+    expect(events.some((e) => e.type === 'reasoning_delta' && e.text === 'Thinking...')).toBe(true);
+    expect(events.find((e) => e.type === 'usage')).toEqual({
+      type: 'usage',
+      usage: {
+        inputTokens: 100,
+        outputTokens: 18,
+        cacheReadTokens: 20,
+        reasoningTokens: 5,
+      },
+    });
+
+    // Verify OpenAI wire ordering: finish_reason before usage chunk before [DONE]
+    const finishIdx = sseOutput.findIndex((c) => c.includes('"finish_reason":"stop"'));
+    const usageIdx = sseOutput.findIndex(
+      (c) => c.includes('"choices":[]') && c.includes('"usage"'),
+    );
+    const doneIdx = sseOutput.findIndex((c) => c.trim() === 'data: [DONE]');
+    expect(finishIdx).toBeGreaterThan(-1);
+    expect(usageIdx).toBeGreaterThan(finishIdx);
+    expect(doneIdx).toBeGreaterThan(usageIdx);
+
+    // supportsStreamIncludeUsage: false (e.g. Ollama) must omit stream_options
+    const compatStream = await adapter.invokeStream(parsed.canonicalRequest, {
+      providerId: 'ollama-local',
+      providerConfig: {
+        type: 'openai_compat',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        supportsStreamIncludeUsage: false,
+        keys: [{ label: 'ollama', apiKey: 'ollama' }],
+      },
+      credential: { label: 'ollama', apiKey: 'ollama' },
+      serverConfig: DEFAULT_SERVER_CONFIG,
+      signal: new AbortController().signal,
+      fetchImpl: mockFetch,
+    });
+    expect(sentBodies[1]?.stream_options).toBeUndefined();
+    for await (const _ of compatStream) {
+      // drain
+    }
+  });
+
+  it('3. handles multi-turn tool calling (parallel tool calls + tool_result reverse lookup + streaming tool deltas)', async () => {
+    const turn1Fixture = readFixture('tool-calling-turn1.json');
+    const turn1Sse = readFixture('tool-calling-turn1.sse');
+    const turn2Fixture = readFixture('tool-calling-turn2.json');
+
+    // Turn 1 non-stream
+    const turn1Req = parseOpenAIChatRequest(
+      {
+        model: 'gpt-4.1',
+        messages: [{ role: 'user', content: 'Weather and time in Hanoi?' }],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'get_weather',
+              parameters: { type: 'object', properties: { city: { type: 'string' } } },
+            },
+          },
+          {
+            type: 'function',
+            function: {
+              name: 'get_time',
+              parameters: { type: 'object', properties: { timezone: { type: 'string' } } },
+            },
+          },
+        ],
+        tool_choice: 'auto',
+      },
+      'req-tool-1',
+    );
+
+    const turn1Res = await adapter.invoke(turn1Req.canonicalRequest, {
+      providerId: 'openai',
+      providerConfig: OPENAI_PROVIDER,
+      credential: { label: 'primary', apiKey: 'sk-test' },
+      serverConfig: DEFAULT_SERVER_CONFIG,
+      signal: new AbortController().signal,
+      fetchImpl: async () => new Response(turn1Fixture, { status: 200 }),
+    });
+
+    expect(turn1Res.finishReason).toBe('tool_calls');
+    expect(turn1Res.content).toEqual([
+      {
+        type: 'tool_use',
+        id: 'call_weather_1',
+        name: 'get_weather',
+        input: { city: 'Hanoi', unit: 'celsius' },
+      },
+      {
+        type: 'tool_use',
+        id: 'call_time_2',
+        name: 'get_time',
+        input: { timezone: 'Asia/Ho_Chi_Minh' },
+      },
+    ]);
+
+    // Turn 1 streaming tool calls
+    const toolStream = await adapter.invokeStream(
+      { ...turn1Req.canonicalRequest, stream: true },
+      {
+        providerId: 'openai',
+        providerConfig: OPENAI_PROVIDER,
+        credential: { label: 'primary', apiKey: 'sk-test' },
+        serverConfig: DEFAULT_SERVER_CONFIG,
+        signal: new AbortController().signal,
+        fetchImpl: async () =>
+          new Response(makeByteSplitStream(turn1Sse, [11, 13, 17]), {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }),
+      },
+    );
+    const toolEvents: CanonicalStreamEvent[] = [];
+    for await (const event of toolStream) {
+      toolEvents.push(event);
+    }
+    expect(toolEvents.some((e) => e.type === 'tool_call_start' && e.name === 'get_weather')).toBe(
+      true,
+    );
+    const toolArgs = toolEvents
+      .filter((e): e is Extract<CanonicalStreamEvent, { type: 'tool_call_delta' }> => {
+        return e.type === 'tool_call_delta';
+      })
+      .map((e) => e.argumentsDelta)
+      .join('');
+    expect(JSON.parse(toolArgs)).toEqual({ city: 'Hanoi' });
+    expect(toolEvents.some((e) => e.type === 'tool_call_end' && e.index === 0)).toBe(true);
+    expect(toolEvents.some((e) => e.type === 'done' && e.finishReason === 'tool_calls')).toBe(true);
+
+    // Turn 2 inbound parse must reverse-lookup toolName from earlier assistant tool_calls
+    const turn2Req = parseOpenAIChatRequest(
+      {
+        model: 'gpt-4.1',
+        messages: [
+          { role: 'user', content: 'Weather and time in Hanoi?' },
+          {
+            role: 'assistant',
+            content: null,
+            tool_calls: [
+              {
+                id: 'call_weather_1',
+                type: 'function',
+                function: { name: 'get_weather', arguments: '{"city":"Hanoi"}' },
+              },
+              {
+                id: 'call_time_2',
+                type: 'function',
+                function: { name: 'get_time', arguments: '' },
+              },
+            ],
+          },
+          { role: 'tool', tool_call_id: 'call_weather_1', content: '{"tempC":28}' },
+          { role: 'tool', tool_call_id: 'call_time_2', content: '{"time":"14:30"}' },
+        ],
+      },
+      'req-tool-2',
+    );
+
+    expect(turn2Req.canonicalRequest.messages[2]?.content[0]).toEqual({
+      type: 'tool_result',
+      toolUseId: 'call_weather_1',
+      toolName: 'get_weather',
+      content: '{"tempC":28}',
+    });
+    expect(turn2Req.canonicalRequest.messages[3]?.content[0]).toEqual({
+      type: 'tool_result',
+      toolUseId: 'call_time_2',
+      toolName: 'get_time',
+      content: '{"time":"14:30"}',
+    });
+
+    const turn2Res = await adapter.invoke(turn2Req.canonicalRequest, {
+      providerId: 'openai',
+      providerConfig: OPENAI_PROVIDER,
+      credential: { label: 'primary', apiKey: 'sk-test' },
+      serverConfig: DEFAULT_SERVER_CONFIG,
+      signal: new AbortController().signal,
+      fetchImpl: async () => new Response(turn2Fixture, { status: 200 }),
+    });
+    expect(turn2Res.content).toEqual([
+      { type: 'text', text: 'It is 28°C in Hanoi and 14:30 local time.' },
+    ]);
+  });
+
+  it('4. maps 400, 401, 429 (with Retry-After), and 500 errors and classifies retryability without leaking secrets', async () => {
+    const cases: Array<{
+      status: number;
+      fixture: string;
+      headers?: Record<string, string>;
+      expectedKind: string;
+      expectedRetryable: boolean;
+      expectedFallback: boolean;
+      expectedMaxSameProvider: number;
+    }> = [
+      {
+        status: 400,
+        fixture: 'error-400.json',
+        expectedKind: 'client_error',
+        expectedRetryable: false,
+        expectedFallback: false,
+        expectedMaxSameProvider: 0,
+      },
+      {
+        status: 401,
+        fixture: 'error-401.json',
+        expectedKind: 'auth_error',
+        expectedRetryable: true,
+        expectedFallback: true,
+        expectedMaxSameProvider: Number.POSITIVE_INFINITY,
+      },
+      {
+        status: 429,
+        fixture: 'error-429.json',
+        headers: { 'Retry-After': '12' },
+        expectedKind: 'rate_limit',
+        expectedRetryable: true,
+        expectedFallback: true,
+        expectedMaxSameProvider: Number.POSITIVE_INFINITY,
+      },
+      {
+        status: 500,
+        fixture: 'error-500.json',
+        expectedKind: 'server_error',
+        expectedRetryable: true,
+        expectedFallback: true,
+        expectedMaxSameProvider: 1,
+      },
+    ];
+
+    for (const tc of cases) {
+      const body = readFixture(tc.fixture);
+      let caught: unknown;
+      try {
+        await adapter.invoke(
+          {
+            requestId: `req-err-${tc.status}`,
+            model: 'gpt-4.1',
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+            stream: false,
+          },
+          {
+            providerId: 'openai',
+            providerConfig: OPENAI_PROVIDER,
+            credential: { label: 'primary', apiKey: 'sk-test' },
+            serverConfig: DEFAULT_SERVER_CONFIG,
+            signal: new AbortController().signal,
+            fetchImpl: async () => new Response(body, { status: tc.status, headers: tc.headers }),
+          },
+        );
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(GatewayError);
+      const err = caught as GatewayError;
+      expect(err.failureKind).toBe(tc.expectedKind);
+
+      const decision = classifyRetryability(err);
+      expect(decision.retryable).toBe(tc.expectedRetryable);
+      expect(decision.fallbackNextTarget).toBe(tc.expectedFallback);
+      expect(decision.maxSameProviderRetries).toBe(tc.expectedMaxSameProvider);
+
+      if (tc.status === 401) {
+        expect(err.message).not.toContain('sk-1234567890abcdefghijklmnop');
+      }
+      if (tc.status === 429) {
+        expect(err.retryAfterMs).toBe(12000);
+        const payload = toOpenAIErrorPayload(err);
+        expect(payload.error.type).toBe('rate_limit_error');
+      }
+    }
+
+    // HTTP-date Retry-After parsing
+    const now = Date.UTC(2026, 11, 20, 7, 0, 0);
+    expect(parseRetryAfterMs('Sun, 20 Dec 2026 07:00:15 GMT', now)).toBe(15000);
+    expect(parseRetryAfterMs('invalid', now)).toBeUndefined();
+  });
+
+  it('5. cancels upstream stream promptly on mid-stream AbortSignal', async () => {
+    let upstreamCancelled = false;
+    const encoder = new TextEncoder();
+
+    const hangingStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"id":"chatcmpl-abort","object":"chat.completion.chunk","created":1,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"First"},"finish_reason":null}]}\n\n',
+          ),
+        );
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    });
+
+    const controller = new AbortController();
+    const stream = await adapter.invokeStream(
+      {
+        requestId: 'req-abort-1',
+        model: 'gpt-4.1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'stream' }] }],
+        stream: true,
+      },
+      {
+        providerId: 'openai',
+        providerConfig: OPENAI_PROVIDER,
+        credential: { label: 'primary', apiKey: 'sk-test' },
+        serverConfig: DEFAULT_SERVER_CONFIG,
+        signal: controller.signal,
+        fetchImpl: async () =>
+          new Response(hangingStream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }),
+      },
+    );
+
+    const received: CanonicalStreamEvent[] = [];
+    let caught: unknown;
+    try {
+      for await (const event of stream) {
+        received.push(event);
+        if (event.type === 'text_delta') {
+          controller.abort(new Error('client disconnected'));
+        }
+      }
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(received.some((e) => e.type === 'text_delta' && e.text === 'First')).toBe(true);
+    expect(upstreamCancelled).toBe(true);
+    expect(caught).toBeInstanceOf(GatewayError);
+    expect((caught as GatewayError).failureKind).toBe('client_abort');
+    expect(classifyRetryability(caught, controller.signal).retryable).toBe(false);
+  });
+});

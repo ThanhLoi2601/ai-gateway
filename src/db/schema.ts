@@ -1,4 +1,4 @@
-import { index, integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { index, integer, real, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
 
 export const virtualKeys = sqliteTable('virtual_keys', {
   id: text('id').primaryKey(),
@@ -14,26 +14,38 @@ export const virtualKeys = sqliteTable('virtual_keys', {
   lastUsedAt: integer('last_used_at'),
 });
 
-export const providerCredentials = sqliteTable('provider_credentials', {
-  id: text('id').primaryKey(),
-  providerId: text('provider_id').notNull(),
-  label: text('label').notNull(),
-  encryptedSecret: text('encrypted_secret').notNull(),
-  isActive: integer('is_active').notNull().default(1),
-  createdAt: integer('created_at').notNull(),
-  updatedAt: integer('updated_at').notNull(),
-});
+export const providerCredentials = sqliteTable(
+  'provider_credentials',
+  {
+    id: text('id').primaryKey(),
+    providerId: text('provider_id').notNull(),
+    label: text('label').notNull(),
+    encryptedSecret: text('encrypted_secret').notNull(),
+    isActive: integer('is_active').notNull().default(1),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_provider_credentials_provider_label').on(table.providerId, table.label),
+  ],
+);
 
-export const modelPricing = sqliteTable('model_pricing', {
-  id: text('id').primaryKey(),
-  providerType: text('provider_type').notNull(),
-  modelPattern: text('model_pattern').notNull(),
-  inputPer1mUsd: real('input_per_1m_usd').notNull(),
-  outputPer1mUsd: real('output_per_1m_usd').notNull(),
-  cacheReadPer1mUsd: real('cache_read_per_1m_usd').notNull().default(0),
-  cacheWritePer1mUsd: real('cache_write_per_1m_usd').notNull().default(0),
-  updatedAt: integer('updated_at').notNull(),
-});
+export const modelPricing = sqliteTable(
+  'model_pricing',
+  {
+    id: text('id').primaryKey(),
+    providerType: text('provider_type').notNull(),
+    modelPattern: text('model_pattern').notNull(),
+    inputPer1mUsd: real('input_per_1m_usd').notNull(),
+    outputPer1mUsd: real('output_per_1m_usd').notNull(),
+    cacheReadPer1mUsd: real('cache_read_per_1m_usd').notNull().default(0),
+    cacheWritePer1mUsd: real('cache_write_per_1m_usd').notNull().default(0),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_model_pricing_type_pattern').on(table.providerType, table.modelPattern),
+  ],
+);
 
 export const usageLogs = sqliteTable(
   'usage_logs',

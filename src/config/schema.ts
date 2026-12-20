@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseEncryptionKey } from '../security/crypto.js';
 
 export const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(8787),
@@ -8,8 +9,29 @@ export const envSchema = z.object({
   CONFIG_PATH: z.string().min(1).default('./config/gateway.yaml'),
   ADMIN_MASTER_KEY: z.string().trim().min(32, 'ADMIN_MASTER_KEY must be at least 32 characters'),
   ENCRYPTION_MASTER_KEY: z.preprocess(
-    (v) => (v === '' ? undefined : v),
-    z.string().min(1).optional(),
+    (v) => {
+      if (typeof v !== 'string') {
+        return v;
+      }
+      const trimmed = v.trim();
+      return trimmed === '' ? undefined : trimmed;
+    },
+    z
+      .string()
+      .optional()
+      .superRefine((value, ctx) => {
+        if (value === undefined) {
+          return;
+        }
+        try {
+          parseEncryptionKey(value);
+        } catch (error) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: error instanceof Error ? error.message : 'Invalid ENCRYPTION_MASTER_KEY',
+          });
+        }
+      }),
   ),
 });
 

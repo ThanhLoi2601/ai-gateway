@@ -1,0 +1,8 @@
+{
+  "error": {
+    "message": "Invalid parameter: max_tokens must be positive",
+    "type": "invalid_request_error",
+    "param": "max_tokens",
+    "code": "invalid_value"
+  }
+}

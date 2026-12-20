@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type DatabaseConnection, createDatabase } from '../../src/db/client.js';
 import { runMigrations } from '../../src/db/migrate.js';
-import { usageLogs, virtualKeys } from '../../src/db/schema.js';
+import { modelPricing, providerCredentials, usageLogs, virtualKeys } from '../../src/db/schema.js';
 
 describe('SQLite WAL and migrations', () => {
   const tempDirs: string[] = [];
@@ -65,9 +65,26 @@ describe('SQLite WAL and migrations', () => {
     expect(indexNames).toContain('idx_usage_created_at');
     expect(indexNames).toContain('idx_usage_vkey_created');
     expect(indexNames).toContain('idx_usage_provider_model');
+    const providerCredIndexes = (
+      sqlite
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'provider_credentials'",
+        )
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(providerCredIndexes).toContain('uq_provider_credentials_provider_label');
+
+    const pricingIndexes = (
+      sqlite
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'model_pricing'",
+        )
+        .all() as Array<{ name: string }>
+    ).map((row) => row.name);
+    expect(pricingIndexes).toContain('uq_model_pricing_type_pattern');
   });
 
-  it('enforces UNIQUE(key_hash) and FOREIGN KEY(virtual_key_id)', () => {
+  it('enforces UNIQUE(key_hash), UNIQUE(provider_id, label), UNIQUE(provider_type, model_pattern), and FOREIGN KEY(virtual_key_id)', () => {
     const { db } = setupTempDb();
     runMigrations(db);
 
@@ -114,5 +131,61 @@ describe('SQLite WAL and migrations', () => {
         })
         .run(),
     ).toThrow(/FOREIGN KEY/);
+
+    db.insert(providerCredentials)
+      .values({
+        id: 'pc-1',
+        providerId: 'openai',
+        label: 'primary',
+        encryptedSecret: 'v1:iv:tag:ct',
+        isActive: 1,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+
+    expect(() =>
+      db
+        .insert(providerCredentials)
+        .values({
+          id: 'pc-2',
+          providerId: 'openai',
+          label: 'primary',
+          encryptedSecret: 'v1:iv:tag:ct2',
+          isActive: 1,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .run(),
+    ).toThrow(/UNIQUE/);
+
+    db.insert(modelPricing)
+      .values({
+        id: 'mp-1',
+        providerType: 'openai',
+        modelPattern: 'gpt-4.1',
+        inputPer1mUsd: 2,
+        outputPer1mUsd: 8,
+        cacheReadPer1mUsd: 0.5,
+        cacheWritePer1mUsd: 0,
+        updatedAt: now,
+      })
+      .run();
+
+    expect(() =>
+      db
+        .insert(modelPricing)
+        .values({
+          id: 'mp-2',
+          providerType: 'openai',
+          modelPattern: 'gpt-4.1',
+          inputPer1mUsd: 3,
+          outputPer1mUsd: 9,
+          cacheReadPer1mUsd: 0.5,
+          cacheWritePer1mUsd: 0,
+          updatedAt: now,
+        })
+        .run(),
+    ).toThrow(/UNIQUE/);
   });
 });

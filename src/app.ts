@@ -1,12 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
+import {
+  type UpstreamAdapterRegistry,
+  createDefaultUpstreamRegistry,
+} from './adapters/upstream/registry.js';
 import type { AppConfig } from './config/schema.js';
+import { GatewayError } from './core/errors.js';
+import { GatewayExecutor } from './core/executor.js';
+import { KeyPool } from './core/key-pool.js';
+import { PricingService } from './core/pricing.js';
+import { GatewayRouter } from './core/router.js';
 import type { AppDatabase } from './db/client.js';
+import { UsageQueue } from './db/usage-queue.js';
 import type { GatewayVariables } from './middleware/virtual-key-auth.js';
 import { createAdminRoutes } from './routes/admin.js';
 import { createHealthRoutes } from './routes/health.js';
 import { sendErrorResponse } from './routes/http-errors.js';
+import { createV1Routes } from './routes/v1.js';
 import { type Logger, createLogger } from './security/redaction.js';
 
 const REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{1,128}$/;
@@ -17,6 +28,11 @@ export interface CreateAppOptions {
   config: AppConfig;
   startedAtMs?: number;
   logger?: Logger;
+  keyPool?: KeyPool;
+  pricing?: PricingService;
+  usageQueue?: UsageQueue;
+  registry?: UpstreamAdapterRegistry;
+  fetchImpl?: typeof fetch;
 }
 
 export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayVariables }> {
@@ -24,6 +40,33 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
   const startedAtMs = options.startedAtMs ?? Date.now();
   const logger = options.logger ?? createLogger(options.config.env.LOG_LEVEL);
   const providersLoaded = Object.keys(options.config.gateway.providers).length;
+  const keyPool =
+    options.keyPool ??
+    new KeyPool({
+      providers: options.config.gateway.providers,
+      resilience: options.config.gateway.resilience,
+      logger,
+    });
+  const pricing = options.pricing ?? new PricingService({ db: options.db });
+  const usageQueue =
+    options.usageQueue ??
+    new UsageQueue({
+      db: options.db,
+      sqlite: options.sqlite,
+      logger,
+    });
+  const registry = options.registry ?? createDefaultUpstreamRegistry();
+  const router = new GatewayRouter(options.config.gateway);
+  const executor = new GatewayExecutor({
+    config: options.config.gateway,
+    router,
+    keyPool,
+    registry,
+    pricing,
+    usageQueue,
+    logger,
+    fetchImpl: options.fetchImpl,
+  });
 
   app.use('*', async (c, next) => {
     const incomingRequestId = c.req.header('x-request-id');
@@ -57,10 +100,20 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
   );
 
   app.route(
+    '/v1',
+    createV1Routes({
+      db: options.db,
+      router,
+      executor,
+    }),
+  );
+
+  app.route(
     '/admin',
     createAdminRoutes({
       db: options.db,
       adminMasterKey: options.config.env.ADMIN_MASTER_KEY,
+      keyPool,
     }),
   );
 
@@ -73,6 +126,15 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
   });
 
   app.onError((error, c) => {
+    if (error instanceof GatewayError) {
+      return sendErrorResponse(c, error.status, {
+        message: error.message,
+        type: error.type,
+        code: error.code,
+        param: error.param,
+      });
+    }
+
     logger.error('unhandled_error', {
       requestId: c.get('requestId'),
       method: c.req.method,

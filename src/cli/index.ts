@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { createDatabase } from '../db/client.js';
 import { runMigrations } from '../db/migrate.js';
+import { queryUsageSummary } from '../db/usage.js';
 import { createVirtualKey, listVirtualKeys, revokeVirtualKey } from '../db/virtual-keys.js';
 
 export interface CliIO {
@@ -17,12 +18,14 @@ Usage:
   pnpm cli -- key create --name <name> [--models <m1,m2>] [--rpm <int>] [--budget <usd>] [--json] [--db <path>]
   pnpm cli -- key list [--json] [--db <path>]
   pnpm cli -- key revoke <id> [--json] [--db <path>]
+  pnpm cli -- usage [--days <int>] [--provider <id>] [--key <id>] [--json] [--db <path>]
   pnpm cli -- --help
 
 Commands:
   key create   Create a new virtual API key (plaintext apiKey is printed once only)
   key list     List virtual API keys (metadata only, never keyHash)
   key revoke   Soft-revoke a virtual API key by ID
+  usage        Show usage and estimated cost summary
 `;
 
 interface ParsedArgs {
@@ -36,6 +39,9 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set([
   '--rpm',
   '--budget',
   '--db',
+  '--days',
+  '--provider',
+  '--key',
 ]);
 const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(['--json', '--help', '-h']);
 
@@ -161,13 +167,70 @@ export async function runCli(
   }
 
   const [group, action, ...rest] = parsed.positionals;
+  const dbPath = resolveDatabasePath(parsed.flags, env);
+  const jsonOutput = parsed.flags.get('--json') === true;
+
+  if (group === 'usage') {
+    try {
+      assertAllowedFlags(
+        parsed.flags,
+        new Set(['--days', '--provider', '--key', '--db', '--json']),
+      );
+      if (action !== undefined || rest.length > 0) {
+        throw new Error('Unexpected positional arguments for usage command');
+      }
+
+      const daysRaw = getStringFlag(parsed.flags, '--days');
+      const days = daysRaw !== undefined ? parsePositiveInt(daysRaw, '--days') : 7;
+      const provider = getStringFlag(parsed.flags, '--provider')?.trim() || undefined;
+      const virtualKeyId = getStringFlag(parsed.flags, '--key')?.trim() || undefined;
+      const fromMs = Date.now() - days * 24 * 60 * 60 * 1000;
+
+      const conn = createDatabase(dbPath);
+      try {
+        runMigrations(conn.db);
+        const report = queryUsageSummary(conn.db, {
+          fromMs,
+          provider,
+          virtualKeyId,
+        });
+
+        if (jsonOutput) {
+          io.stdout(`${JSON.stringify({ days, ...report }, null, 2)}\n`);
+        } else {
+          const lines = [
+            `Usage Summary (last ${days} days):`,
+            `  requests:       ${report.totals.requests} (ok: ${report.totals.successRequests}, err: ${report.totals.errorRequests})`,
+            `  tokens:         in=${report.totals.inputTokens} out=${report.totals.outputTokens} cache_read=${report.totals.cacheReadTokens} cache_write=${report.totals.cacheWriteTokens}`,
+            `  costUsd:        $${report.totals.costUsd.toFixed(6)}`,
+            `  avgLatencyMs:   ${report.totals.avgLatencyMs}`,
+            `  avgTtftMs:      ${report.totals.avgTtftMs ?? 'n/a'}`,
+          ];
+          if (report.byModel.length > 0) {
+            lines.push('', 'By Model:');
+            for (const row of report.byModel) {
+              lines.push(
+                `  ${row.provider}/${row.model} | req=${row.requests} | in=${row.inputTokens} out=${row.outputTokens} | $${row.costUsd.toFixed(6)}`,
+              );
+            }
+          }
+          io.stdout(`${lines.join('\n')}\n`);
+        }
+        return 0;
+      } finally {
+        conn.close();
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to query usage summary';
+      io.stderr(`Error: ${message}\n`);
+      return 1;
+    }
+  }
+
   if (group !== 'key') {
     io.stderr(`Error: Unknown command "${group ?? ''}"\n\n${HELP_TEXT}`);
     return 1;
   }
-
-  const dbPath = resolveDatabasePath(parsed.flags, env);
-  const jsonOutput = parsed.flags.get('--json') === true;
 
   if (action === 'create') {
     try {

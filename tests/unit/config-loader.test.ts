@@ -240,4 +240,41 @@ providers:
       /ADMIN_MASTER_KEY must be at least 32 characters/,
     );
   });
+
+  it('trims and validates ENCRYPTION_MASTER_KEY via parseEncryptionKey without leaking invalid values', () => {
+    const adminKey = 'a'.repeat(32);
+    const hexKey = '0123456789abcdef'.repeat(4);
+    const base64Key = Buffer.alloc(32, 7).toString('base64');
+
+    const withWhitespace = loadEnvConfig({
+      ADMIN_MASTER_KEY: adminKey,
+      ENCRYPTION_MASTER_KEY: '   \t  ',
+    });
+    expect(withWhitespace.ENCRYPTION_MASTER_KEY).toBeUndefined();
+
+    const withHex = loadEnvConfig({
+      ADMIN_MASTER_KEY: adminKey,
+      ENCRYPTION_MASTER_KEY: `  ${hexKey}  `,
+    });
+    expect(withHex.ENCRYPTION_MASTER_KEY).toBe(hexKey);
+
+    const withBase64 = loadEnvConfig({
+      ADMIN_MASTER_KEY: adminKey,
+      ENCRYPTION_MASTER_KEY: ` ${base64Key} `,
+    });
+    expect(withBase64.ENCRYPTION_MASTER_KEY).toBe(base64Key);
+
+    const badSecret = 'not-a-valid-encryption-key-secret-value';
+    try {
+      loadEnvConfig({
+        ADMIN_MASTER_KEY: adminKey,
+        ENCRYPTION_MASTER_KEY: badSecret,
+      });
+      expect.unreachable('Expected ConfigError to be thrown');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as Error).message).toContain('ENCRYPTION_MASTER_KEY');
+      expect((error as Error).message).not.toContain(badSecret);
+    }
+  });
 });

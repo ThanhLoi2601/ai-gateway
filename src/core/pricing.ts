@@ -147,6 +147,19 @@ function isProviderType(value: string): value is ProviderType {
   );
 }
 
+const PATTERN_BOUNDARY_CHARS: ReadonlySet<string> = new Set(['-', ':', '@', '_', '.']);
+
+function matchesModelPattern(model: string, pattern: string): boolean {
+  if (model === pattern) {
+    return true;
+  }
+  if (!model.startsWith(pattern)) {
+    return false;
+  }
+  const nextChar = model[pattern.length];
+  return nextChar !== undefined && PATTERN_BOUNDARY_CHARS.has(nextChar);
+}
+
 function findBestRuleForCandidates(
   rules: readonly PricingRule[],
   model: string,
@@ -159,7 +172,7 @@ function findBestRuleForCandidates(
 
   let best: PricingRule | undefined;
   for (const rule of rules) {
-    if (model.startsWith(rule.modelPattern)) {
+    if (matchesModelPattern(model, rule.modelPattern)) {
       if (!best || rule.modelPattern.length > best.modelPattern.length) {
         best = rule;
       }
@@ -242,13 +255,16 @@ export class PricingService {
     const outputTokens = Math.max(0, usage.outputTokens);
     const cacheReadTokens = Math.max(0, usage.cacheReadTokens ?? 0);
     const cacheWriteTokens = Math.max(0, usage.cacheWriteTokens ?? 0);
+    const reasoningTokens = Math.max(0, usage.reasoningTokens ?? 0);
 
     const billableInputTokens =
       providerType === 'anthropic' ? inputTokens : Math.max(0, inputTokens - cacheReadTokens);
+    const billableOutputTokens =
+      providerType === 'gemini' ? outputTokens + reasoningTokens : outputTokens;
 
     const cost =
       (billableInputTokens / 1_000_000) * rule.inputPer1mUsd +
-      (outputTokens / 1_000_000) * rule.outputPer1mUsd +
+      (billableOutputTokens / 1_000_000) * rule.outputPer1mUsd +
       (cacheReadTokens / 1_000_000) * rule.cacheReadPer1mUsd +
       (cacheWriteTokens / 1_000_000) * rule.cacheWritePer1mUsd;
 

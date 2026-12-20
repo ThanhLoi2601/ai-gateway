@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import dotenv from 'dotenv';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
+import { loadDotEnvIfExists } from '../config/loader.js';
 import { type AppDatabase, createDatabase } from './client.js';
 
 export function resolveMigrationsFolder(customFolder?: string): string {
@@ -22,11 +22,16 @@ function isMainModule(): boolean {
   if (!entry) {
     return false;
   }
-  return path.resolve(entry) === fileURLToPath(import.meta.url);
+  const resolvedEntry = path.resolve(entry);
+  const currentFile = fileURLToPath(import.meta.url);
+  if (process.platform === 'win32') {
+    return resolvedEntry.toLowerCase() === currentFile.toLowerCase();
+  }
+  return resolvedEntry === currentFile;
 }
 
 if (isMainModule()) {
-  dotenv.config();
+  loadDotEnvIfExists();
   const databasePath = process.env.DATABASE_PATH ?? './data/gateway.sqlite';
   const conn = createDatabase(databasePath);
   try {

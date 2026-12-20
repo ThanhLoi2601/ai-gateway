@@ -1,4 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
 import { parse } from 'yaml';
 import type { ZodError } from 'zod';
 import {
@@ -131,6 +133,21 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
     throw new ConfigError(`Invalid environment configuration: ${formatZodIssues(result.error)}`);
   }
   return result.data;
+}
+
+export function loadDotEnvIfExists(
+  envFilePath: string = path.resolve(process.cwd(), '.env'),
+  targetEnv: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!existsSync(envFilePath)) {
+    return false;
+  }
+  const result = dotenv.config({
+    path: envFilePath,
+    processEnv: targetEnv as Record<string, string>,
+    override: false,
+  });
+  return result.error === undefined;
 }
 
 export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {

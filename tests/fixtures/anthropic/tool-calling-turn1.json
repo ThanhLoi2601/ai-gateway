@@ -1,0 +1,35 @@
+{
+  "id": "msg_ant_tool_turn1",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5-20250929",
+  "content": [
+    {
+      "type": "text",
+      "text": "Let me check both weather and time."
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_weather_1",
+      "name": "get_weather",
+      "input": {
+        "city": "Hanoi",
+        "unit": "celsius"
+      }
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_time_2",
+      "name": "get_time",
+      "input": {
+        "timezone": "Asia/Ho_Chi_Minh"
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 180,
+    "output_tokens": 64
+  }
+}

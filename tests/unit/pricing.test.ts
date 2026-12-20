@@ -79,4 +79,39 @@ describe('PricingService', () => {
       }),
     ).toBe(0);
   });
+
+  it('bills Gemini reasoningTokens at output rate without double-counting OpenAI, and enforces prefix boundaries', () => {
+    const service = new PricingService();
+
+    // Prefix boundaries: o3 must NOT match o300, gpt-4.1 must NOT match gpt-4.10
+    expect(service.findPricing('openai', 'o3')?.modelPattern).toBe('o3');
+    expect(service.findPricing('openai', 'o3-2025-04-16')?.modelPattern).toBe('o3');
+    expect(service.findPricing('openai', 'o300')).toBeUndefined();
+    expect(service.findPricing('openai', 'gpt-4.10')).toBeUndefined();
+    expect(service.findPricing('gemini', 'gemini-2.5-pro-preview-05-06')?.modelPattern).toBe(
+      'gemini-2.5-pro',
+    );
+
+    // Gemini candidatesTokenCount excludes thoughtsTokenCount -> both billed at output rate
+    // Input: 1M - 200k cached = 800k * 1.25 = 1.00
+    // Cached: 200k * 0.3125 = 0.0625
+    // Output + reasoning: (100k + 400k) * 10 = 5.00
+    // Total = 6.0625
+    const geminiCost = service.calculateCost('gemini', 'gemini-2.5-pro', {
+      inputTokens: 1_000_000,
+      outputTokens: 100_000,
+      cacheReadTokens: 200_000,
+      reasoningTokens: 400_000,
+    });
+    expect(geminiCost).toBe(6.0625);
+
+    // OpenAI completion_tokens already includes reasoning_tokens -> must NOT double-count
+    // Input: 1M * 2 = 2.00; Output: 500k * 8 = 4.00 => 6.00
+    const openAiCost = service.calculateCost('openai', 'o3', {
+      inputTokens: 1_000_000,
+      outputTokens: 500_000,
+      reasoningTokens: 300_000,
+    });
+    expect(openAiCost).toBe(6.0);
+  });
 });

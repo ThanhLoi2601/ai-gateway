@@ -11,7 +11,7 @@ import type {
   CanonicalToolDefinition,
   CanonicalUsage,
 } from '../../core/canonical.js';
-import { GatewayError } from '../../core/errors.js';
+import { GatewayError, isClientAbortError } from '../../core/errors.js';
 import { redactString } from '../../security/redaction.js';
 
 const textPartSchema = z.object({
@@ -376,6 +376,7 @@ export interface OpenAIStreamSerializerOptions {
   model: string;
   includeUsage: boolean;
   created?: number;
+  signal?: AbortSignal;
 }
 
 export async function* serializeOpenAIChatStream(
@@ -389,6 +390,7 @@ export async function* serializeOpenAIChatStream(
   let latestUsage: CanonicalUsage | undefined;
   let doneSent = false;
   let errored = false;
+  let aborted = false;
 
   const makeChunk = (
     delta: Record<string, unknown>,
@@ -418,100 +420,120 @@ export async function* serializeOpenAIChatStream(
     return makeChunk({ role: 'assistant', content: '' });
   };
 
-  for await (const event of events) {
-    switch (event.type) {
-      case 'message_start': {
-        id = event.id;
-        const roleChunk = ensureRoleChunk();
-        if (roleChunk) {
-          yield roleChunk;
-        }
-        break;
-      }
-      case 'reasoning_delta': {
-        const roleChunk = ensureRoleChunk();
-        if (roleChunk) {
-          yield roleChunk;
-        }
-        yield makeChunk({ reasoning_content: event.text });
-        break;
-      }
-      case 'text_delta': {
-        const roleChunk = ensureRoleChunk();
-        if (roleChunk) {
-          yield roleChunk;
-        }
-        yield makeChunk({ content: event.text });
-        break;
-      }
-      case 'tool_call_start': {
-        const roleChunk = ensureRoleChunk();
-        if (roleChunk) {
-          yield roleChunk;
-        }
-        yield makeChunk({
-          tool_calls: [
-            {
-              index: event.index,
-              id: event.id,
-              type: 'function',
-              function: {
-                name: event.name,
-                arguments: '',
-              },
-            },
-          ],
-        });
-        break;
-      }
-      case 'tool_call_delta': {
-        const roleChunk = ensureRoleChunk();
-        if (roleChunk) {
-          yield roleChunk;
-        }
-        yield makeChunk({
-          tool_calls: [
-            {
-              index: event.index,
-              function: {
-                arguments: event.argumentsDelta,
-              },
-            },
-          ],
-        });
-        break;
-      }
-      case 'tool_call_end': {
-        break;
-      }
-      case 'usage': {
-        latestUsage = event.usage;
-        break;
-      }
-      case 'done': {
-        if (!doneSent) {
-          doneSent = true;
-          yield makeChunk({}, serializeFinishReason(event.finishReason));
-        }
-        break;
-      }
-      case 'error': {
-        errored = true;
-        const errorPayload = {
-          error: {
-            message: redactString(event.message),
-            type: 'api_error',
-            param: null,
-            code: event.code,
-          },
-        };
-        yield `event: error\ndata: ${JSON.stringify(errorPayload)}\n\n`;
-        return;
-      }
-    }
+  if (options.signal?.aborted) {
+    return;
   }
 
-  if (errored) {
+  try {
+    for await (const event of events) {
+      if (options.signal?.aborted) {
+        aborted = true;
+        return;
+      }
+
+      switch (event.type) {
+        case 'message_start': {
+          id = event.id;
+          const roleChunk = ensureRoleChunk();
+          if (roleChunk) {
+            yield roleChunk;
+          }
+          break;
+        }
+        case 'reasoning_delta': {
+          if (event.text.length === 0) {
+            break;
+          }
+          const roleChunk = ensureRoleChunk();
+          if (roleChunk) {
+            yield roleChunk;
+          }
+          yield makeChunk({ reasoning_content: event.text });
+          break;
+        }
+        case 'text_delta': {
+          const roleChunk = ensureRoleChunk();
+          if (roleChunk) {
+            yield roleChunk;
+          }
+          yield makeChunk({ content: event.text });
+          break;
+        }
+        case 'tool_call_start': {
+          const roleChunk = ensureRoleChunk();
+          if (roleChunk) {
+            yield roleChunk;
+          }
+          yield makeChunk({
+            tool_calls: [
+              {
+                index: event.index,
+                id: event.id,
+                type: 'function',
+                function: {
+                  name: event.name,
+                  arguments: '',
+                },
+              },
+            ],
+          });
+          break;
+        }
+        case 'tool_call_delta': {
+          const roleChunk = ensureRoleChunk();
+          if (roleChunk) {
+            yield roleChunk;
+          }
+          yield makeChunk({
+            tool_calls: [
+              {
+                index: event.index,
+                function: {
+                  arguments: event.argumentsDelta,
+                },
+              },
+            ],
+          });
+          break;
+        }
+        case 'tool_call_end': {
+          break;
+        }
+        case 'usage': {
+          latestUsage = event.usage;
+          break;
+        }
+        case 'done': {
+          if (!doneSent) {
+            doneSent = true;
+            yield makeChunk({}, serializeFinishReason(event.finishReason));
+          }
+          break;
+        }
+        case 'error': {
+          errored = true;
+          const errorPayload = {
+            error: {
+              message: redactString(event.message),
+              type: 'api_error',
+              param: null,
+              code: event.code,
+            },
+          };
+          yield `event: error\ndata: ${JSON.stringify(errorPayload)}\n\n`;
+          return;
+        }
+      }
+    }
+  } catch (error) {
+    if (isClientAbortError(error, options.signal)) {
+      aborted = true;
+      return;
+    }
+    throw error;
+  }
+
+  if (errored || aborted || options.signal?.aborted) {
     return;
   }
 
@@ -539,16 +561,41 @@ export function createOpenAISseReadableStream(
   options: OpenAIStreamSerializerOptions,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
-  const iterator = serializeOpenAIChatStream(events, options)[Symbol.asyncIterator]();
+  const eventIterator = events[Symbol.asyncIterator]();
+  const wrappedEvents: AsyncIterable<CanonicalStreamEvent> = {
+    [Symbol.asyncIterator]: () => eventIterator,
+  };
+  const serializerIterator = serializeOpenAIChatStream(wrappedEvents, options)[
+    Symbol.asyncIterator
+  ]();
   let closed = false;
+
+  const teardown = async (): Promise<void> => {
+    try {
+      await serializerIterator.return?.();
+    } catch {
+      // Ignore teardown errors when client disconnects.
+    }
+    try {
+      await eventIterator.return?.();
+    } catch {
+      // Ignore teardown errors when client disconnects.
+    }
+  };
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       if (closed) {
         return;
       }
+      if (options.signal?.aborted) {
+        closed = true;
+        await teardown();
+        controller.close();
+        return;
+      }
       try {
-        const result = await iterator.next();
+        const result = await serializerIterator.next();
         if (closed) {
           return;
         }
@@ -563,6 +610,11 @@ export function createOpenAISseReadableStream(
           return;
         }
         closed = true;
+        if (isClientAbortError(error, options.signal)) {
+          await teardown();
+          controller.close();
+          return;
+        }
         const message =
           error instanceof Error ? redactString(error.message) : 'Streaming failed unexpectedly';
         const errorPayload = {
@@ -581,11 +633,7 @@ export function createOpenAISseReadableStream(
     },
     async cancel() {
       closed = true;
-      try {
-        await iterator.return?.();
-      } catch {
-        // Ignore teardown errors when client disconnects.
-      }
+      await teardown();
     },
   });
 }

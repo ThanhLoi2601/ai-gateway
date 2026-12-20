@@ -1,8 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ConfigError,
+  loadDotEnvIfExists,
   loadEnvConfig,
   loadGatewayConfig,
   parseGatewayConfigYaml,
@@ -275,6 +278,23 @@ providers:
       expect(error).toBeInstanceOf(ConfigError);
       expect((error as Error).message).toContain('ENCRYPTION_MASTER_KEY');
       expect((error as Error).message).not.toContain(badSecret);
+    }
+  });
+
+  it('auto-loads .env when present without overriding existing variables and returns false when missing', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'ai-gateway-dotenv-test-'));
+    try {
+      const missingPath = path.join(dir, 'missing.env');
+      const targetEnv: NodeJS.ProcessEnv = { EXISTING_KEY: 'from-process' };
+      expect(loadDotEnvIfExists(missingPath, targetEnv)).toBe(false);
+
+      const envPath = path.join(dir, '.env');
+      writeFileSync(envPath, 'EXISTING_KEY=from-file\nNEW_FROM_FILE=loaded-value\n', 'utf8');
+      expect(loadDotEnvIfExists(envPath, targetEnv)).toBe(true);
+      expect(targetEnv.EXISTING_KEY).toBe('from-process');
+      expect(targetEnv.NEW_FROM_FILE).toBe('loaded-value');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

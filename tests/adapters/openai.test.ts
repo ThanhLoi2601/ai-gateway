@@ -7,7 +7,7 @@ import {
   serializeOpenAIChatResponse,
   serializeOpenAIChatStream,
 } from '../../src/adapters/inbound/openai-chat.js';
-import { OpenAIUpstreamAdapter } from '../../src/adapters/upstream/openai.js';
+import { OpenAIUpstreamAdapter, buildUpstreamHeaders } from '../../src/adapters/upstream/openai.js';
 import type { ProviderConfig } from '../../src/config/schema.js';
 import type { CanonicalStreamEvent } from '../../src/core/canonical.js';
 import {
@@ -547,5 +547,88 @@ describe('OpenAI inbound & upstream adapters (golden fixtures)', () => {
     expect(caught).toBeInstanceOf(GatewayError);
     expect((caught as GatewayError).failureKind).toBe('client_abort');
     expect(classifyRetryability(caught, controller.signal).retryable).toBe(false);
+  });
+
+  it('deduplicates lowercase defaultHeaders against Authorization and Content-Type and classifies SSE 4xx errors as non-retryable', async () => {
+    const headers = buildUpstreamHeaders(
+      {
+        type: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        defaultHeaders: {
+          authorization: 'Bearer wrong-key',
+          'content-type': 'text/plain',
+          accept: 'text/plain',
+          'x-custom': 'ok',
+        },
+        keys: [{ label: 'primary', apiKey: 'sk-real-key' }],
+      },
+      'sk-real-key',
+      true,
+    );
+    expect(headers.get('authorization')).toBe('Bearer sk-real-key');
+    expect(headers.get('content-type')).toBe('application/json');
+    expect(headers.get('accept')).toBe('text/event-stream');
+    expect(headers.get('x-custom')).toBe('ok');
+    expect(Array.from(headers.keys()).filter((k) => k === 'authorization')).toHaveLength(1);
+
+    const sseInvalid =
+      'event: error\ndata: {"error":{"message":"context too long","type":"invalid_request_error","code":"context_length_exceeded"}}\n\n';
+    const invalidStream = await adapter.invokeStream(
+      {
+        requestId: 'req-sse-invalid',
+        model: 'gpt-4.1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        stream: true,
+      },
+      {
+        providerId: 'openai',
+        providerConfig: OPENAI_PROVIDER,
+        credential: { label: 'primary', apiKey: 'sk-test' },
+        serverConfig: DEFAULT_SERVER_CONFIG,
+        signal: new AbortController().signal,
+        fetchImpl: async () => new Response(sseInvalid, { status: 200 }),
+      },
+    );
+
+    let invalidCaught: unknown;
+    try {
+      for await (const _ of invalidStream) {
+        // drain
+      }
+    } catch (error) {
+      invalidCaught = error;
+    }
+    expect(invalidCaught).toBeInstanceOf(GatewayError);
+    expect(invalidCaught).toMatchObject({
+      status: 400,
+      type: 'invalid_request_error',
+      code: 'context_length_exceeded',
+      failureKind: 'client_error',
+    });
+    expect(classifyRetryability(invalidCaught).retryable).toBe(false);
+
+    const sse422 =
+      'event: error\ndata: {"error":{"message":"bad schema","status":422,"code":"unprocessable_entity"}}\n\n';
+    const stream422 = await adapter.invokeStream(
+      {
+        requestId: 'req-sse-422',
+        model: 'gpt-4.1',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        stream: true,
+      },
+      {
+        providerId: 'openai',
+        providerConfig: OPENAI_PROVIDER,
+        credential: { label: 'primary', apiKey: 'sk-test' },
+        serverConfig: DEFAULT_SERVER_CONFIG,
+        signal: new AbortController().signal,
+        fetchImpl: async () => new Response(sse422, { status: 200 }),
+      },
+    );
+    await expect(async () => {
+      for await (const _ of stream422) {
+        // drain
+      }
+    }).rejects.toMatchObject({ status: 422, failureKind: 'client_error' });
   });
 });

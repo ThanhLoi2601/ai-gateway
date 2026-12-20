@@ -61,6 +61,7 @@ export function createV1Routes(options: V1RoutesOptions): Hono<{ Variables: Gate
           requestId,
           model: parsed.requestedModel,
           includeUsage: parsed.includeUsage,
+          signal: c.req.raw.signal,
         });
 
         return new Response(sseStream, {

@@ -140,6 +140,31 @@ describe('healthz, admin API, virtual key auth middleware, and CLI', () => {
       headers: { Authorization: 'Bearer short' },
     });
     expect(wrongDifferentLength.status).toBe(401);
+
+    for (const protectedPath of ['/admin/usage', '/admin/providers/status']) {
+      expect((await app.request(protectedPath)).status).toBe(401);
+      expect(
+        (
+          await app.request(protectedPath, {
+            headers: { Authorization: `Basic ${ADMIN_KEY}` },
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await app.request(protectedPath, {
+            headers: { Authorization: `Bearer ${'z'.repeat(ADMIN_KEY.length)}` },
+          })
+        ).status,
+      ).toBe(401);
+      expect(
+        (
+          await app.request(protectedPath, {
+            headers: { Authorization: 'Bearer short' },
+          })
+        ).status,
+      ).toBe(401);
+    }
   });
 
   it('runs full admin create/list/revoke lifecycle without storing plaintext or exposing keyHash', async () => {

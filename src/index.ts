@@ -1,7 +1,6 @@
 import { serve } from '@hono/node-server';
-import dotenv from 'dotenv';
 import { createApp } from './app.js';
-import { loadAppConfig } from './config/loader.js';
+import { loadAppConfig, loadDotEnvIfExists } from './config/loader.js';
 import { seedDefaultPricing } from './core/pricing.js';
 import { createDatabase } from './db/client.js';
 import { runMigrations } from './db/migrate.js';
@@ -11,7 +10,7 @@ import { createLogger } from './security/redaction.js';
 const SHUTDOWN_TIMEOUT_MS = 10000;
 
 function main(): void {
-  dotenv.config();
+  loadDotEnvIfExists();
 
   const config = loadAppConfig();
   const logger = createLogger(config.env.LOG_LEVEL);

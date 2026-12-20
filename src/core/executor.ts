@@ -148,7 +148,7 @@ export class GatewayExecutor {
             params,
             providerId: target.providerId,
             resolvedModel: target.model,
-            credentialLabel: lastCredentialLabel,
+            credentialLabel: triedLabels.size === 0 ? null : lastCredentialLabel,
             isStream: false,
             statusCode: 499,
             errorCode: 'client_aborted',
@@ -161,8 +161,11 @@ export class GatewayExecutor {
 
         const credential = this.keyPool.acquireKey(target.providerId, triedLabels);
         if (!credential) {
-          lastProviderId = target.providerId;
-          lastModel = target.model;
+          if (triedLabels.size === 0) {
+            lastProviderId = target.providerId;
+            lastModel = target.model;
+            lastCredentialLabel = null;
+          }
           if (!lastError) {
             lastError = new GatewayError({
               message: `No healthy API keys available for provider "${target.providerId}"`,
@@ -345,7 +348,7 @@ export class GatewayExecutor {
             params,
             providerId: target.providerId,
             resolvedModel: target.model,
-            credentialLabel: lastCredentialLabel,
+            credentialLabel: triedLabels.size === 0 ? null : lastCredentialLabel,
             isStream: true,
             statusCode: 499,
             errorCode: 'client_aborted',
@@ -358,8 +361,11 @@ export class GatewayExecutor {
 
         const credential = this.keyPool.acquireKey(target.providerId, triedLabels);
         if (!credential) {
-          lastProviderId = target.providerId;
-          lastModel = target.model;
+          if (triedLabels.size === 0) {
+            lastProviderId = target.providerId;
+            lastModel = target.model;
+            lastCredentialLabel = null;
+          }
           if (!lastError) {
             lastError = new GatewayError({
               message: `No healthy API keys available for provider "${target.providerId}"`,
@@ -546,7 +552,7 @@ export class GatewayExecutor {
     throw finalError;
   }
 
-  private async *wrapCommittedStream(args: {
+  private wrapCommittedStream(args: {
     iterator: AsyncIterator<CanonicalStreamEvent>;
     firstEvent: CanonicalStreamEvent;
     firstEventAtMs: number;
@@ -558,11 +564,15 @@ export class GatewayExecutor {
     fallbackCount: number;
     params: ExecuteParams;
   }): AsyncIterable<CanonicalStreamEvent> {
+    let firstEventConsumed = false;
     let firstTokenAtMs: number | undefined;
     let latestUsage: CanonicalUsage | undefined;
     let statusCode = 200;
     let errorCode: string | null = null;
     let completedCleanly = false;
+    let terminalErrorDelivered = false;
+    let finalized = false;
+    let finalizePromise: Promise<void> | null = null;
 
     const observeEvent = (event: CanonicalStreamEvent, timestampMs: number): void => {
       if (firstTokenAtMs === undefined && isFirstTokenEvent(event)) {
@@ -577,96 +587,157 @@ export class GatewayExecutor {
       }
     };
 
-    try {
-      observeEvent(args.firstEvent, args.firstEventAtMs);
-      yield args.firstEvent;
+    const onAbort = (): void => {
+      if (!completedCleanly && errorCode === null) {
+        statusCode = 499;
+        errorCode = 'client_aborted';
+      }
+      void finalize();
+    };
 
-      while (true) {
-        if (args.params.signal.aborted) {
+    const finalize = (): Promise<void> => {
+      if (finalizePromise) {
+        return finalizePromise;
+      }
+      finalized = true;
+      args.params.signal.removeEventListener('abort', onAbort);
+
+      finalizePromise = (async () => {
+        try {
+          await args.iterator.return?.();
+        } catch {
+          // Ignore teardown errors when stream closes or client cancels.
+        }
+
+        if (completedCleanly && !args.params.signal.aborted && errorCode === null) {
+          this.keyPool.recordSuccess(args.providerId, args.credentialLabel);
+        }
+
+        if ((!completedCleanly || args.params.signal.aborted) && errorCode === null) {
           statusCode = 499;
           errorCode = 'client_aborted';
-          return;
         }
 
-        const step = await args.iterator.next();
-        if (step.done) {
-          if (errorCode === null) {
-            completedCleanly = true;
-          }
-          return;
-        }
+        const latencyMs = this.now() - args.startedAtMs;
+        const ttftMs = firstEventConsumed
+          ? (firstTokenAtMs ?? args.firstEventAtMs) - args.startedAtMs
+          : null;
+        const costUsd = latestUsage
+          ? this.pricing.calculateCost(args.providerType, args.resolvedModel, latestUsage)
+          : 0;
 
-        observeEvent(step.value, this.now());
-        yield step.value;
-      }
-    } catch (error) {
-      if (isClientAbortError(error, args.params.signal)) {
-        statusCode = 499;
-        errorCode = 'client_aborted';
-        return;
-      }
+        this.recordUsageSafe({
+          params: args.params,
+          providerId: args.providerId,
+          resolvedModel: args.resolvedModel,
+          credentialLabel: args.credentialLabel,
+          isStream: true,
+          statusCode,
+          errorCode,
+          fallbackCount: args.fallbackCount,
+          latencyMs,
+          ttftMs,
+          usage: latestUsage,
+          costUsd,
+        });
+      })();
 
-      const gatewayError = normalizeUnexpectedError(error, args.providerId, args.resolvedModel);
-      statusCode = gatewayError.status;
-      errorCode = gatewayError.code;
-      const decision = classifyRetryability(gatewayError, args.params.signal);
-      this.updateKeyPoolOnError(
-        args.providerId,
-        args.credentialLabel,
-        gatewayError,
-        decision.failureKind,
-      );
+      return finalizePromise;
+    };
 
-      this.logger.warn('upstream_stream_post_first_byte_error', {
-        requestId: args.params.canonicalRequest.requestId,
-        providerId: args.providerId,
-        model: args.resolvedModel,
-        credentialLabel: args.credentialLabel,
-        errorCode: gatewayError.code,
-      });
-
-      yield {
-        type: 'error',
-        code: gatewayError.code,
-        message: gatewayError.message,
-      };
-    } finally {
-      try {
-        await args.iterator.return?.();
-      } catch {
-        // Ignore teardown errors when stream closes or client cancels.
-      }
-
-      if (completedCleanly && !args.params.signal.aborted && errorCode === null) {
-        this.keyPool.recordSuccess(args.providerId, args.credentialLabel);
-      }
-
-      const latencyMs = this.now() - args.startedAtMs;
-      const ttftMs = (firstTokenAtMs ?? args.firstEventAtMs) - args.startedAtMs;
-      const costUsd = latestUsage
-        ? this.pricing.calculateCost(args.providerType, args.resolvedModel, latestUsage)
-        : 0;
-
-      if (args.params.signal.aborted && errorCode === null) {
-        statusCode = 499;
-        errorCode = 'client_aborted';
-      }
-
-      this.recordUsageSafe({
-        params: args.params,
-        providerId: args.providerId,
-        resolvedModel: args.resolvedModel,
-        credentialLabel: args.credentialLabel,
-        isStream: true,
-        statusCode,
-        errorCode,
-        fallbackCount: args.fallbackCount,
-        latencyMs,
-        ttftMs,
-        usage: latestUsage,
-        costUsd,
-      });
+    args.params.signal.addEventListener('abort', onAbort, { once: true });
+    if (args.params.signal.aborted) {
+      onAbort();
     }
+
+    return {
+      [Symbol.asyncIterator]: (): AsyncIterator<CanonicalStreamEvent> => ({
+        next: async (): Promise<IteratorResult<CanonicalStreamEvent>> => {
+          if (args.params.signal.aborted) {
+            await finalize();
+            throw createClientAbortError(args.providerId, args.resolvedModel);
+          }
+
+          if (finalized || terminalErrorDelivered) {
+            return { value: undefined, done: true };
+          }
+
+          if (!firstEventConsumed) {
+            firstEventConsumed = true;
+            observeEvent(args.firstEvent, args.firstEventAtMs);
+            return { value: args.firstEvent, done: false };
+          }
+
+          try {
+            const step = await args.iterator.next();
+            if (args.params.signal.aborted) {
+              await finalize();
+              throw createClientAbortError(args.providerId, args.resolvedModel);
+            }
+
+            if (step.done) {
+              if (errorCode === null) {
+                completedCleanly = true;
+              }
+              await finalize();
+              return { value: undefined, done: true };
+            }
+
+            observeEvent(step.value, this.now());
+            return { value: step.value, done: false };
+          } catch (error) {
+            if (isClientAbortError(error, args.params.signal)) {
+              statusCode = 499;
+              errorCode = 'client_aborted';
+              await finalize();
+              throw createClientAbortError(args.providerId, args.resolvedModel);
+            }
+
+            const gatewayError = normalizeUnexpectedError(
+              error,
+              args.providerId,
+              args.resolvedModel,
+            );
+            statusCode = gatewayError.status;
+            errorCode = gatewayError.code;
+            const decision = classifyRetryability(gatewayError, args.params.signal);
+            this.updateKeyPoolOnError(
+              args.providerId,
+              args.credentialLabel,
+              gatewayError,
+              decision.failureKind,
+            );
+
+            this.logger.warn('upstream_stream_post_first_byte_error', {
+              requestId: args.params.canonicalRequest.requestId,
+              providerId: args.providerId,
+              model: args.resolvedModel,
+              credentialLabel: args.credentialLabel,
+              errorCode: gatewayError.code,
+            });
+
+            terminalErrorDelivered = true;
+            await finalize();
+            return {
+              value: {
+                type: 'error',
+                code: gatewayError.code,
+                message: gatewayError.message,
+              },
+              done: false,
+            };
+          }
+        },
+        return: async (): Promise<IteratorResult<CanonicalStreamEvent>> => {
+          if (!completedCleanly && errorCode === null) {
+            statusCode = 499;
+            errorCode = 'client_aborted';
+          }
+          await finalize();
+          return { value: undefined, done: true };
+        },
+      }),
+    };
   }
 
   private resolveRouteOrRecord(params: ExecuteParams, isStream: boolean, startedAtMs: number) {

@@ -1,5 +1,7 @@
 import type { ProviderType } from '../../config/schema.js';
 import { GatewayError } from '../../core/errors.js';
+import { AnthropicUpstreamAdapter } from './anthropic.js';
+import { GeminiUpstreamAdapter } from './gemini.js';
 import { OpenAIUpstreamAdapter } from './openai.js';
 import type { UpstreamAdapter } from './types.js';
 
@@ -34,5 +36,7 @@ export class UpstreamAdapterRegistry {
 export function createDefaultUpstreamRegistry(): UpstreamAdapterRegistry {
   const registry = new UpstreamAdapterRegistry();
   registry.register(new OpenAIUpstreamAdapter());
+  registry.register(new AnthropicUpstreamAdapter());
+  registry.register(new GeminiUpstreamAdapter());
   return registry;
 }

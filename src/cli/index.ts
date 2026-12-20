@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import dotenv from 'dotenv';
+import { loadDotEnvIfExists } from '../config/loader.js';
 import { createDatabase } from '../db/client.js';
 import { runMigrations } from '../db/migrate.js';
 import { queryUsageSummary } from '../db/usage.js';
@@ -383,11 +383,16 @@ function isMainModule(): boolean {
   if (!entry) {
     return false;
   }
-  return path.resolve(entry) === fileURLToPath(import.meta.url);
+  const resolvedEntry = path.resolve(entry);
+  const currentFile = fileURLToPath(import.meta.url);
+  if (process.platform === 'win32') {
+    return resolvedEntry.toLowerCase() === currentFile.toLowerCase();
+  }
+  return resolvedEntry === currentFile;
 }
 
 if (isMainModule()) {
-  dotenv.config();
+  loadDotEnvIfExists();
   runCli(process.argv.slice(2))
     .then((exitCode) => {
       process.exitCode = exitCode;

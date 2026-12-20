@@ -9,14 +9,16 @@ import type {
   CanonicalUsage,
 } from '../../core/canonical.js';
 import { GatewayError, mapUpstreamHttpError } from '../../core/errors.js';
+import {
+  MAX_ERROR_BODY_BYTES,
+  createAttemptAbortState,
+  isRecord,
+  mergeHeaders,
+  normalizeTransportError,
+  readTextCapped,
+} from './http-utils.js';
 import { parseSseStream } from './sse-parser.js';
 import type { UpstreamAdapter, UpstreamAdapterContext } from './types.js';
-
-const MAX_ERROR_BODY_BYTES = 16 * 1024;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 function mapFinishReason(raw: unknown): CanonicalFinishReason {
   if (typeof raw !== 'string') {
@@ -233,61 +235,16 @@ function buildUpstreamUrl(baseUrl: string): string {
   return `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
 }
 
-function buildUpstreamHeaders(
+export function buildUpstreamHeaders(
   providerConfig: ProviderConfig,
   apiKey: string,
   stream: boolean,
-): Record<string, string> {
-  const headers: Record<string, string> = {};
-  if (providerConfig.defaultHeaders) {
-    for (const [key, value] of Object.entries(providerConfig.defaultHeaders)) {
-      headers[key] = value;
-    }
-  }
-  headers['Content-Type'] = 'application/json';
-  headers.Authorization = `Bearer ${apiKey}`;
-  headers.Accept = stream ? 'text/event-stream' : 'application/json';
-  return headers;
-}
-
-async function readTextCapped(response: Response, maxBytes: number): Promise<string> {
-  if (!response.body) {
-    return await response.text();
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: false });
-  let totalBytes = 0;
-  let result = '';
-
-  try {
-    while (totalBytes < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done) {
-        result += decoder.decode();
-        break;
-      }
-      const remaining = maxBytes - totalBytes;
-      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-      totalBytes += slice.byteLength;
-      result += decoder.decode(slice, { stream: true });
-      if (value.byteLength >= remaining) {
-        break;
-      }
-    }
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // Ignore cancel errors on drained error bodies.
-    }
-    try {
-      reader.releaseLock();
-    } catch {
-      // Ignore already released locks.
-    }
-  }
-
-  return result;
+): Headers {
+  return mergeHeaders(providerConfig.defaultHeaders, {
+    'content-type': 'application/json',
+    authorization: `Bearer ${apiKey}`,
+    accept: stream ? 'text/event-stream' : 'application/json',
+  });
 }
 
 function parseToolArguments(raw: unknown): Record<string, unknown> {
@@ -380,115 +337,6 @@ function parseNonStreamResponse(
   };
 }
 
-interface AttemptAbortState {
-  controller: AbortController;
-  didTimeout: () => boolean;
-  clearConnectTimer: () => void;
-  cleanup: () => void;
-}
-
-function createAttemptAbortState(
-  clientSignal: AbortSignal,
-  connectTimeoutMs: number,
-  requestTimeoutMs: number,
-): AttemptAbortState {
-  const controller = new AbortController();
-  let timedOut = false;
-
-  const onClientAbort = (): void => {
-    controller.abort(clientSignal.reason);
-  };
-  clientSignal.addEventListener('abort', onClientAbort, { once: true });
-
-  const connectTimer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`Upstream connect timeout after ${connectTimeoutMs}ms`));
-  }, connectTimeoutMs);
-  connectTimer.unref();
-
-  const requestTimer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`Upstream request timeout after ${requestTimeoutMs}ms`));
-  }, requestTimeoutMs);
-  requestTimer.unref();
-
-  let connectCleared = false;
-  const clearConnectTimer = (): void => {
-    if (!connectCleared) {
-      connectCleared = true;
-      clearTimeout(connectTimer);
-    }
-  };
-
-  const cleanup = (): void => {
-    clearConnectTimer();
-    clearTimeout(requestTimer);
-    clientSignal.removeEventListener('abort', onClientAbort);
-  };
-
-  return {
-    controller,
-    didTimeout: () => timedOut,
-    clearConnectTimer,
-    cleanup,
-  };
-}
-
-function normalizeTransportError(
-  error: unknown,
-  clientSignal: AbortSignal,
-  didTimeout: boolean,
-  providerId: string,
-  model: string,
-  credentialLabel: string,
-): GatewayError {
-  if (error instanceof GatewayError) {
-    return error;
-  }
-
-  if (clientSignal.aborted) {
-    return new GatewayError({
-      message: 'Request aborted by client',
-      status: 499 as GatewayError['status'],
-      type: 'api_error',
-      code: 'client_aborted',
-      failureKind: 'client_abort',
-      providerId,
-      model,
-      credentialLabel,
-      cause: error,
-    });
-  }
-
-  if (didTimeout) {
-    return new GatewayError({
-      message: 'Upstream request timed out',
-      status: 504,
-      type: 'api_error',
-      code: 'upstream_timeout',
-      failureKind: 'timeout',
-      providerId,
-      model,
-      credentialLabel,
-      cause: error,
-    });
-  }
-
-  const detail =
-    error instanceof Error ? error.message : 'Network error communicating with upstream';
-  return new GatewayError({
-    message: `Upstream network error: ${detail}`,
-    status: 502,
-    type: 'api_error',
-    code: 'upstream_network_error',
-    failureKind: 'server_error',
-    providerId,
-    model,
-    credentialLabel,
-    cause: error,
-  });
-}
-
 function parseSseErrorPayload(
   payload: Record<string, unknown>,
   providerId: string,
@@ -498,19 +346,105 @@ function parseSseErrorPayload(
   const errObj = isRecord(payload.error) ? payload.error : payload;
   const message =
     typeof errObj.message === 'string' ? errObj.message : 'Upstream streaming error occurred';
-  const code = typeof errObj.code === 'string' ? errObj.code : 'upstream_stream_error';
+  const rawCode = typeof errObj.code === 'string' ? errObj.code : undefined;
+  const code = rawCode ?? 'upstream_stream_error';
   const rawType = typeof errObj.type === 'string' ? errObj.type : 'api_error';
-  const isRateLimit = code === 'rate_limit_exceeded' || rawType === 'rate_limit_error';
+  const rawStatus =
+    typeof errObj.status === 'number'
+      ? errObj.status
+      : typeof errObj.status_code === 'number'
+        ? errObj.status_code
+        : typeof errObj.code === 'number'
+          ? errObj.code
+          : undefined;
+
+  if (rawStatus === 429 || code === 'rate_limit_exceeded' || rawType === 'rate_limit_error') {
+    return new GatewayError({
+      message,
+      status: 429,
+      type: 'rate_limit_error',
+      code,
+      failureKind: 'rate_limit',
+      providerId,
+      model,
+      credentialLabel,
+      upstreamStatus: rawStatus,
+    });
+  }
+
+  if (
+    rawStatus === 401 ||
+    rawStatus === 403 ||
+    rawType === 'authentication_error' ||
+    rawType === 'permission_error' ||
+    code === 'invalid_api_key'
+  ) {
+    return new GatewayError({
+      message,
+      status: 502,
+      type:
+        rawStatus === 403 || rawType === 'permission_error'
+          ? 'permission_error'
+          : 'authentication_error',
+      code,
+      failureKind: 'auth_error',
+      providerId,
+      model,
+      credentialLabel,
+      upstreamStatus: rawStatus,
+    });
+  }
+
+  const isClientError =
+    rawType === 'invalid_request_error' ||
+    rawType === 'not_found_error' ||
+    rawType === 'payload_too_large' ||
+    rawType === 'unprocessable_entity' ||
+    code === 'invalid_request_error' ||
+    code === 'context_length_exceeded' ||
+    code === 'invalid_value' ||
+    code === 'bad_request' ||
+    code === 'payload_too_large' ||
+    code === 'unprocessable_entity' ||
+    (rawStatus !== undefined &&
+      rawStatus >= 400 &&
+      rawStatus < 500 &&
+      rawStatus !== 401 &&
+      rawStatus !== 403 &&
+      rawStatus !== 429);
+
+  if (isClientError) {
+    const gatewayStatus =
+      rawStatus === 413 || rawType === 'payload_too_large' || code === 'payload_too_large'
+        ? 413
+        : rawStatus === 422 || rawType === 'unprocessable_entity' || code === 'unprocessable_entity'
+          ? 422
+          : rawStatus === 404 || rawType === 'not_found_error'
+            ? 404
+            : 400;
+    return new GatewayError({
+      message,
+      status: gatewayStatus,
+      type: rawType === 'api_error' ? 'invalid_request_error' : rawType,
+      code: rawCode ?? 'invalid_request_error',
+      failureKind: 'client_error',
+      providerId,
+      model,
+      credentialLabel,
+      upstreamStatus: rawStatus,
+    });
+  }
 
   return new GatewayError({
     message,
-    status: isRateLimit ? 429 : 502,
-    type: isRateLimit ? 'rate_limit_error' : rawType,
+    status: 502,
+    type: rawType,
     code,
-    failureKind: isRateLimit ? 'rate_limit' : 'server_error',
+    failureKind: 'server_error',
     providerId,
     model,
     credentialLabel,
+    upstreamStatus: rawStatus,
   });
 }
 

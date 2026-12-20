@@ -1,20 +1,33 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { type IncomingMessage, type Server, type ServerResponse, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
+import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createOpenAISseReadableStream,
+  serializeOpenAIChatStream,
+} from '../../src/adapters/inbound/openai-chat.js';
+import { ANTHROPIC_VERSION } from '../../src/adapters/upstream/anthropic.js';
+import { createDefaultUpstreamRegistry } from '../../src/adapters/upstream/registry.js';
 import { createApp } from '../../src/app.js';
 import { runCli } from '../../src/cli/index.js';
 import type { AppConfig } from '../../src/config/schema.js';
+import { GatewayExecutor } from '../../src/core/executor.js';
 import { KeyPool } from '../../src/core/key-pool.js';
 import { PricingService, seedDefaultPricing } from '../../src/core/pricing.js';
+import { GatewayRouter } from '../../src/core/router.js';
 import { type DatabaseConnection, createDatabase } from '../../src/db/client.js';
 import { runMigrations } from '../../src/db/migrate.js';
+import { usageLogs } from '../../src/db/schema.js';
 import { UsageQueue } from '../../src/db/usage-queue.js';
 import { createVirtualKey, revokeVirtualKey } from '../../src/db/virtual-keys.js';
 import { createLogger } from '../../src/security/redaction.js';
+
+const FIXTURES_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../fixtures');
 
 const ADMIN_KEY = 'admin-master-key-for-v1-integration-tests-32+';
 
@@ -539,7 +552,7 @@ describe('v1 gateway integration (mock HTTP upstream)', () => {
     });
     mockServers.push(primary, backup);
 
-    const { app, usageQueue, fullKey } = await setupGateway(primary.url, backup.url);
+    const { app, conn, usageQueue, fullKey } = await setupGateway(primary.url, backup.url);
 
     const res = await app.request('/v1/chat/completions', {
       method: 'POST',
@@ -563,6 +576,22 @@ describe('v1 gateway integration (mock HTTP upstream)', () => {
     expect(backupHits).toBe(0);
 
     usageQueue.flushNow();
+
+    const rows = conn.db
+      .select()
+      .from(usageLogs)
+      .where(eq(usageLogs.virtualKeyId, fullKey.id))
+      .all();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      resolvedProvider: 'primary',
+      resolvedModel: 'gpt-4.1',
+      isStream: 1,
+      statusCode: 502,
+      errorCode: 'stream_reset',
+      fallbackCount: 0,
+    });
+    expect(rows[0]?.ttftMs).not.toBeNull();
   });
 
   it('propagates client AbortSignal end-to-end and cancels upstream request promptly without fallback', async () => {
@@ -648,5 +677,607 @@ describe('v1 gateway integration (mock HTTP upstream)', () => {
       ),
     ]);
     expect(backupHits).toBe(0);
+  });
+
+  it('performs cross-provider fallback Anthropic 429 -> Gemini 503 -> OpenAI 200 and serves direct Anthropic/Gemini with usage & cost', async () => {
+    const anthropicTextFixture = readFileSync(
+      path.join(FIXTURES_ROOT, 'anthropic/non-stream-text.json'),
+      'utf8',
+    );
+    const anthropicSseFixture = readFileSync(
+      path.join(FIXTURES_ROOT, 'anthropic/stream-text.sse'),
+      'utf8',
+    );
+    const geminiTextFixture = readFileSync(
+      path.join(FIXTURES_ROOT, 'gemini/non-stream-text.json'),
+      'utf8',
+    );
+    const geminiSseFixture = readFileSync(
+      path.join(FIXTURES_ROOT, 'gemini/stream-text.sse'),
+      'utf8',
+    );
+
+    let failAnthropic = true;
+    let failGemini = true;
+    const seenAnthropicHeaders: Array<{ apiKey: string; version: string }> = [];
+    const seenGeminiUrls: string[] = [];
+    const seenGeminiKeys: string[] = [];
+    let openAiHits = 0;
+
+    const anthropicServer = await startMockUpstream((req, res, body) => {
+      seenAnthropicHeaders.push({
+        apiKey: String(req.headers['x-api-key'] ?? ''),
+        version: String(req.headers['anthropic-version'] ?? ''),
+      });
+      if (failAnthropic) {
+        res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '30' });
+        res.end(
+          JSON.stringify({
+            type: 'error',
+            error: { type: 'rate_limit_error', message: 'limited' },
+          }),
+        );
+        return;
+      }
+      const parsed = JSON.parse(body) as { stream?: boolean };
+      if (parsed.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(anthropicSseFixture);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(anthropicTextFixture);
+    });
+
+    const geminiServer = await startMockUpstream((req, res) => {
+      seenGeminiUrls.push(req.url ?? '');
+      seenGeminiKeys.push(String(req.headers['x-goog-api-key'] ?? ''));
+      if (failGemini) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({ error: { code: 503, message: 'unavailable', status: 'UNAVAILABLE' } }),
+        );
+        return;
+      }
+      if ((req.url ?? '').includes(':streamGenerateContent')) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(geminiSseFixture);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(geminiTextFixture);
+    });
+
+    const openAiServer = await startMockUpstream((_req, res, body) => {
+      openAiHits += 1;
+      const parsed = JSON.parse(body) as { stream?: boolean; model: string };
+      if (parsed.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end(makeSseBody(parsed.model, 'OpenAI fallback SSE'));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(makeCompletionJson(parsed.model, 'OpenAI fallback OK'));
+    });
+
+    mockServers.push(anthropicServer, geminiServer, openAiServer);
+
+    const dir = mkdtempSync(path.join(tmpdir(), 'ai-gateway-cross-provider-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'gateway.sqlite');
+    const conn = createDatabase(dbPath);
+    openConns.push(conn);
+    runMigrations(conn.db);
+    seedDefaultPricing(conn.db);
+
+    const logger = createLogger('warn', () => {});
+    const usageQueue = new UsageQueue({
+      db: conn.db,
+      sqlite: conn.sqlite,
+      logger,
+      batchSize: 50,
+      flushIntervalMs: 5000,
+    });
+    queues.push(usageQueue);
+
+    const config: AppConfig = {
+      env: {
+        PORT: 0,
+        HOST: '127.0.0.1',
+        LOG_LEVEL: 'warn',
+        DATABASE_PATH: dbPath,
+        CONFIG_PATH: './config/gateway.example.yaml',
+        ADMIN_MASTER_KEY: ADMIN_KEY,
+        ENCRYPTION_MASTER_KEY: undefined,
+      },
+      gateway: {
+        server: {
+          requestTimeoutMs: 5000,
+          connectTimeoutMs: 2000,
+          defaultMaxTokens: 4096,
+        },
+        resilience: {
+          rateLimitCooldownMs: 30000,
+          maxCooldownMs: 300000,
+          consecutiveErrorsToTrip: 3,
+          circuitOpenMs: 30000,
+        },
+        providers: {
+          anthropic: {
+            type: 'anthropic',
+            baseUrl: anthropicServer.url.replace(/\/v1$/, ''),
+            keys: [{ label: 'ant-1', apiKey: 'sk-ant-cross-secret-1' }],
+          },
+          gemini: {
+            type: 'gemini',
+            baseUrl: geminiServer.url.replace(/\/v1$/, ''),
+            keys: [{ label: 'gem-1', apiKey: 'AIzaSyCrossSecretKey1234567890' }],
+          },
+          openai: {
+            type: 'openai',
+            baseUrl: openAiServer.url,
+            supportsStreamIncludeUsage: true,
+            keys: [{ label: 'oai-1', apiKey: 'sk-oai-cross-secret-1' }],
+          },
+        },
+        aliases: {
+          smart: {
+            targets: [
+              { provider: 'anthropic', model: 'claude-sonnet-4-5' },
+              { provider: 'gemini', model: 'gemini-2.5-pro' },
+              { provider: 'openai', model: 'gpt-4.1' },
+            ],
+          },
+        },
+        allowDirectProviderPrefix: true,
+      },
+    };
+
+    const keyPool = new KeyPool({
+      providers: config.gateway.providers,
+      resilience: config.gateway.resilience,
+      logger,
+    });
+    const app = createApp({
+      db: conn.db,
+      sqlite: conn.sqlite,
+      config,
+      logger,
+      keyPool,
+      pricing: new PricingService({ db: conn.db }),
+      usageQueue,
+    });
+    const vkey = createVirtualKey(conn.db, { name: 'cross-app', allowedModels: null });
+
+    // Cross-provider non-stream fallback: Anthropic 429 -> Gemini 503 -> OpenAI 200
+    const fallbackRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'smart',
+        messages: [{ role: 'user', content: 'fallback across all three' }],
+      }),
+    });
+    expect(fallbackRes.status).toBe(200);
+    expect(fallbackRes.headers.get('X-Gateway-Provider')).toBe('openai');
+    expect(fallbackRes.headers.get('X-Gateway-Model')).toBe('gpt-4.1');
+    expect(fallbackRes.headers.get('X-Gateway-Fallback-Count')).toBe('2');
+    expect(seenAnthropicHeaders[0]).toEqual({
+      apiKey: 'sk-ant-cross-secret-1',
+      version: ANTHROPIC_VERSION,
+    });
+    expect(seenGeminiKeys[0]).toBe('AIzaSyCrossSecretKey1234567890');
+    expect(seenGeminiUrls[0]).not.toContain('AIzaSyCrossSecretKey1234567890');
+    expect(openAiHits).toBe(1);
+
+    // Direct Anthropic & Gemini (reset cooldowns by recording success)
+    failAnthropic = false;
+    failGemini = false;
+    keyPool.recordSuccess('anthropic', 'ant-1');
+    keyPool.recordSuccess('gemini', 'gem-1');
+
+    const antRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'anthropic/claude-sonnet-4-5',
+        messages: [{ role: 'user', content: 'hi claude' }],
+      }),
+    });
+    expect(antRes.status).toBe(200);
+    expect(antRes.headers.get('X-Gateway-Provider')).toBe('anthropic');
+    const antBody = (await antRes.json()) as {
+      choices: Array<{ message: { content: string; reasoning_content: string } }>;
+    };
+    expect(antBody.choices[0]?.message.content).toContain('Claude');
+    expect(antBody.choices[0]?.message.reasoning_content).toContain('Vietnamese greeting');
+
+    const antStreamRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'anthropic/claude-sonnet-4-5',
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: 'user', content: 'stream claude' }],
+      }),
+    });
+    expect(antStreamRes.status).toBe(200);
+    const antSseText = await antStreamRes.text();
+    expect(antSseText).toContain('Xin chào ');
+    expect(antSseText).toContain('thế giới 🚀!');
+    expect(antSseText).not.toContain('"reasoning_content":""');
+    expect(antSseText).toContain('data: [DONE]');
+
+    const gemRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gemini/gemini-2.5-pro',
+        messages: [{ role: 'user', content: 'hi gemini' }],
+      }),
+    });
+    expect(gemRes.status).toBe(200);
+    expect(gemRes.headers.get('X-Gateway-Provider')).toBe('gemini');
+    const gemBody = (await gemRes.json()) as {
+      choices: Array<{ message: { content: string } }>;
+      usage: { completion_tokens_details: { reasoning_tokens: number } };
+    };
+    expect(gemBody.choices[0]?.message.content).toContain('Gemini');
+    expect(gemBody.usage.completion_tokens_details.reasoning_tokens).toBe(18);
+
+    const gemStreamRes = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gemini/gemini-2.5-pro',
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: 'user', content: 'stream gemini' }],
+      }),
+    });
+    expect(gemStreamRes.status).toBe(200);
+    const gemSseText = await gemStreamRes.text();
+    expect(gemSseText).toContain('Đang suy luận...');
+    expect(gemSseText).toContain('data: [DONE]');
+
+    usageQueue.flushNow();
+    const rows = conn.db.select().from(usageLogs).where(eq(usageLogs.virtualKeyId, vkey.id)).all();
+    expect(rows).toHaveLength(5);
+
+    const fallbackLog = rows.find((r) => r.resolvedProvider === 'openai');
+    expect(fallbackLog?.fallbackCount).toBe(2);
+
+    const antNonStreamLog = rows.find(
+      (r) => r.resolvedProvider === 'anthropic' && r.isStream === 0,
+    );
+    expect(antNonStreamLog?.cacheReadTokens).toBe(80);
+    expect(antNonStreamLog?.cacheWriteTokens).toBe(200);
+    expect(antNonStreamLog?.costUsd).toBeGreaterThan(0);
+
+    // Gemini non-stream: input 140 (50 cached -> 90 * 1.25 + 50 * 0.3125), output 32 + thoughts 18 = 50 * 10
+    const gemNonStreamLog = rows.find((r) => r.resolvedProvider === 'gemini' && r.isStream === 0);
+    expect(gemNonStreamLog?.cacheReadTokens).toBe(50);
+    expect(gemNonStreamLog?.costUsd).toBeCloseTo(0.000628125, 9);
+  });
+
+  it('falls back on 401 and 403 and marks keys cooldown with auth_error', async () => {
+    for (const statusCode of [401, 403]) {
+      let backupHits = 0;
+      const primary = await startMockUpstream((_req, res) => {
+        res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'auth denied' } }));
+      });
+      const backup = await startMockUpstream((_req, res) => {
+        backupHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(makeCompletionJson('gpt-4.1-mini', `recovered-${statusCode}`));
+      });
+      mockServers.push(primary, backup);
+
+      const { app, keyPool, fullKey } = await setupGateway(primary.url, backup.url);
+      const res = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${fullKey.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'smart',
+          messages: [{ role: 'user', content: 'test auth fallback' }],
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get('X-Gateway-Provider')).toBe('backup');
+      expect(res.headers.get('X-Gateway-Fallback-Count')).toBe('1');
+      expect(backupHits).toBe(1);
+
+      const primaryStatus = keyPool.getProvidersStatus().find((p) => p.providerId === 'primary');
+      expect(primaryStatus?.keys.every((k) => k.status === 'cooldown')).toBe(true);
+      expect(primaryStatus?.keys.every((k) => k.lastFailureReason === 'auth_error')).toBe(true);
+    }
+  });
+
+  it('does NOT fallback on 413 or 422 client errors', async () => {
+    for (const statusCode of [413, 422]) {
+      let primaryHits = 0;
+      let backupHits = 0;
+      const primary = await startMockUpstream((_req, res) => {
+        primaryHits += 1;
+        res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: `client error ${statusCode}` } }));
+      });
+      const backup = await startMockUpstream((_req, res) => {
+        backupHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(makeCompletionJson('gpt-4.1-mini', 'should not run'));
+      });
+      mockServers.push(primary, backup);
+
+      const { app, fullKey } = await setupGateway(primary.url, backup.url);
+      const res = await app.request('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${fullKey.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'smart',
+          messages: [{ role: 'user', content: 'too large or unprocessable' }],
+        }),
+      });
+
+      expect(res.status).toBe(statusCode);
+      expect(primaryHits).toBe(1);
+      expect(backupHits).toBe(0);
+    }
+  });
+
+  it('records usage_logs with status 499 and emits no fake [DONE] on pre-first-byte abort and cancel before first pull', async () => {
+    let backupHits = 0;
+    const primary = await startMockUpstream((req, res) => {
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.end(makeSseBody('gpt-4.1', 'Too late'));
+        }
+      }, 2000);
+      req.on('close', () => clearTimeout(timer));
+    });
+    const backup = await startMockUpstream((_req, res) => {
+      backupHits += 1;
+      res.writeHead(200);
+      res.end('{}');
+    });
+    mockServers.push(primary, backup);
+
+    const { conn, usageQueue, fullKey } = await setupGateway(primary.url, backup.url);
+    const config: AppConfig['gateway'] = {
+      server: { requestTimeoutMs: 5000, connectTimeoutMs: 2000, defaultMaxTokens: 4096 },
+      resilience: {
+        rateLimitCooldownMs: 30000,
+        maxCooldownMs: 300000,
+        consecutiveErrorsToTrip: 3,
+        circuitOpenMs: 30000,
+      },
+      providers: {
+        primary: {
+          type: 'openai',
+          baseUrl: primary.url,
+          keys: [{ label: 'p1', apiKey: 'sk-p1' }],
+        },
+        backup: {
+          type: 'openai_compat',
+          baseUrl: backup.url,
+          keys: [{ label: 'b1', apiKey: 'sk-b1' }],
+        },
+      },
+      aliases: {
+        smart: {
+          targets: [
+            { provider: 'primary', model: 'gpt-4.1' },
+            { provider: 'backup', model: 'gpt-4.1-mini' },
+          ],
+        },
+      },
+      allowDirectProviderPrefix: true,
+    };
+
+    const executor = new GatewayExecutor({
+      config,
+      router: new GatewayRouter(config),
+      keyPool: new KeyPool({ providers: config.providers, resilience: config.resilience }),
+      registry: createDefaultUpstreamRegistry(),
+      pricing: new PricingService({ db: conn.db }),
+      usageQueue,
+      logger: createLogger('warn', () => {}),
+    });
+
+    // 1. Pre-first-byte client abort must throw client_abort, never fallback, and record usage_logs
+    const preAbortController = new AbortController();
+    preAbortController.abort(new Error('already cancelled'));
+    await expect(
+      executor.executeStream({
+        canonicalRequest: {
+          requestId: 'req-pre-abort',
+          model: 'smart',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          stream: true,
+        },
+        requestedModel: 'smart',
+        virtualKey: {
+          id: fullKey.id,
+          name: fullKey.name,
+          keyPrefix: fullKey.keyPrefix,
+          allowedModels: fullKey.allowedModels,
+          rateLimitRpm: fullKey.rateLimitRpm,
+          monthlyBudgetUsd: fullKey.monthlyBudgetUsd,
+        },
+        signal: preAbortController.signal,
+      }),
+    ).rejects.toMatchObject({ failureKind: 'client_abort' });
+    expect(backupHits).toBe(0);
+
+    // 2. Cancel BEFORE first pull() on SSE ReadableStream must cancel upstream and record 499 usage_logs
+    const liveController = new AbortController();
+    const fastServer = await startMockUpstream((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(makeSseBody('gpt-4.1', 'Never pulled'));
+    });
+    mockServers.push(fastServer);
+
+    const fastConfig: AppConfig['gateway'] = {
+      ...config,
+      providers: {
+        primary: {
+          type: 'openai',
+          baseUrl: fastServer.url,
+          keys: [{ label: 'p1', apiKey: 'sk-p1' }],
+        },
+      },
+      aliases: {
+        smart: { targets: [{ provider: 'primary', model: 'gpt-4.1' }] },
+      },
+    };
+    const fastExecutor = new GatewayExecutor({
+      config: fastConfig,
+      router: new GatewayRouter(fastConfig),
+      keyPool: new KeyPool({ providers: fastConfig.providers, resilience: fastConfig.resilience }),
+      registry: createDefaultUpstreamRegistry(),
+      pricing: new PricingService({ db: conn.db }),
+      usageQueue,
+      logger: createLogger('warn', () => {}),
+    });
+
+    const streamResult = await fastExecutor.executeStream({
+      canonicalRequest: {
+        requestId: 'req-cancel-before-pull',
+        model: 'smart',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        stream: true,
+      },
+      requestedModel: 'smart',
+      virtualKey: {
+        id: fullKey.id,
+        name: fullKey.name,
+        keyPrefix: fullKey.keyPrefix,
+        allowedModels: fullKey.allowedModels,
+        rateLimitRpm: fullKey.rateLimitRpm,
+        monthlyBudgetUsd: fullKey.monthlyBudgetUsd,
+      },
+      signal: liveController.signal,
+    });
+
+    const sseStream = createOpenAISseReadableStream(streamResult.stream, {
+      requestId: 'req-cancel-before-pull',
+      model: 'smart',
+      includeUsage: true,
+      signal: liveController.signal,
+    });
+    await sseStream.cancel('client closed before pull');
+
+    // 3. Direct serializer abort must NOT emit finish_reason: stop or data: [DONE]
+    const midAbortController = new AbortController();
+    const serialized: string[] = [];
+    for await (const chunk of serializeOpenAIChatStream(
+      (async function* () {
+        yield { type: 'text_delta' as const, text: 'Hello' };
+        midAbortController.abort();
+        yield { type: 'text_delta' as const, text: 'Should not appear' };
+      })(),
+      {
+        requestId: 'req-mid-abort',
+        model: 'smart',
+        includeUsage: true,
+        signal: midAbortController.signal,
+      },
+    )) {
+      serialized.push(chunk);
+    }
+    const joined = serialized.join('');
+    expect(joined).toContain('Hello');
+    expect(joined).not.toContain('Should not appear');
+    expect(joined).not.toContain('"finish_reason":"stop"');
+    expect(joined).not.toContain('data: [DONE]');
+
+    usageQueue.flushNow();
+    const rows = conn.db
+      .select()
+      .from(usageLogs)
+      .where(eq(usageLogs.virtualKeyId, fullKey.id))
+      .all();
+
+    const preAbortRow = rows.find((r) => r.requestId === 'req-pre-abort');
+    expect(preAbortRow).toMatchObject({
+      statusCode: 499,
+      errorCode: 'client_aborted',
+      ttftMs: null,
+      credentialLabel: null,
+    });
+
+    const cancelBeforePullRow = rows.find((r) => r.requestId === 'req-cancel-before-pull');
+    expect(cancelBeforePullRow).toMatchObject({
+      statusCode: 499,
+      errorCode: 'client_aborted',
+      ttftMs: null,
+    });
+  });
+
+  it('resets lastCredentialLabel to null when fallback target has no available keys', async () => {
+    const primary = await startMockUpstream((_req, res) => {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'primary down' } }));
+    });
+    mockServers.push(primary);
+
+    const { app, conn, usageQueue, keyPool, fullKey } = await setupGateway(
+      primary.url,
+      primary.url,
+    );
+    // Exhaust backup's only key so acquireKey('backup') returns null
+    keyPool.recordAuthError('backup', 'backup-key-1', 401);
+
+    const res = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${fullKey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'smart',
+        messages: [{ role: 'user', content: 'all targets fail' }],
+      }),
+    });
+
+    expect(res.status).toBe(503);
+    usageQueue.flushNow();
+    const rows = conn.db
+      .select()
+      .from(usageLogs)
+      .where(eq(usageLogs.virtualKeyId, fullKey.id))
+      .all();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      resolvedProvider: 'backup',
+      resolvedModel: 'gpt-4.1-mini',
+      credentialLabel: null,
+      statusCode: 503,
+    });
   });
 });

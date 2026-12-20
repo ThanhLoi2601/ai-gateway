@@ -1,0 +1,23 @@
+{
+  "responseId": "gem_resp_tool_turn2",
+  "modelVersion": "gemini-2.5-pro",
+  "candidates": [
+    {
+      "content": {
+        "role": "model",
+        "parts": [
+          {
+            "text": "It is 28°C in Hanoi and 14:30 local time."
+          }
+        ]
+      },
+      "finishReason": "STOP",
+      "index": 0
+    }
+  ],
+  "usageMetadata": {
+    "promptTokenCount": 220,
+    "candidatesTokenCount": 16,
+    "totalTokenCount": 236
+  }
+}

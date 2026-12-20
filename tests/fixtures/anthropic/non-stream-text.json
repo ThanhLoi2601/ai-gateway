@@ -1,0 +1,25 @@
+{
+  "id": "msg_ant_text_001",
+  "type": "message",
+  "role": "assistant",
+  "model": "claude-sonnet-4-5-20250929",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "The user wants a concise Vietnamese greeting.",
+      "signature": "sig_ant_opaque_abc123"
+    },
+    {
+      "type": "text",
+      "text": "Xin chào! Tôi là Claude, sẵn sàng hỗ trợ bạn."
+    }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 120,
+    "output_tokens": 35,
+    "cache_creation_input_tokens": 200,
+    "cache_read_input_tokens": 80
+  }
+}

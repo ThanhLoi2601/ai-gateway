@@ -105,8 +105,14 @@ function parsePositiveInt(raw: string, flagName: string): number {
   return parsed;
 }
 
+const MAX_KEY_NAME_LENGTH = 128;
+
 function parseNonNegativeNumber(raw: string, flagName: string): number {
-  const parsed = Number(raw);
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${flagName} must be a non-negative number`);
+  }
+  const parsed = Number(trimmed);
   if (!Number.isFinite(parsed) || parsed < 0) {
     throw new Error(`${flagName} must be a non-negative number`);
   }
@@ -175,6 +181,9 @@ export async function runCli(
       const name = getStringFlag(parsed.flags, '--name')?.trim();
       if (!name) {
         throw new Error('Missing required flag --name <name>');
+      }
+      if (name.length > MAX_KEY_NAME_LENGTH) {
+        throw new Error(`--name must be at most ${MAX_KEY_NAME_LENGTH} characters`);
       }
       const modelsRaw = getStringFlag(parsed.flags, '--models');
       const rpmRaw = getStringFlag(parsed.flags, '--rpm');

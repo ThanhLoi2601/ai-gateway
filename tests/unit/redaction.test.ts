@@ -91,7 +91,68 @@ describe('redaction helpers', () => {
     });
   });
 
-  it('handles circular references safely', () => {
+  it('handles non-string values inside headers objects without throwing', () => {
+    const redacted = redactLogEntry({
+      headers: {
+        authorization: 'Bearer secret-token',
+        'x-retry-count': 3,
+        'x-debug': true,
+        'x-meta': { apiKey: 'secret-nested-key', ok: true },
+        'x-mixed': ['plain', 42, { virtualKey: 'vkey_nested12345' }],
+      },
+    });
+
+    expect(redacted.headers).toEqual({
+      authorization: REDACTED_VALUE,
+      'x-retry-count': 3,
+      'x-debug': true,
+      'x-meta': { apiKey: REDACTED_VALUE, ok: true },
+      'x-mixed': ['plain', 42, { virtualKey: REDACTED_VALUE }],
+    });
+  });
+
+  it('redacts proxy-authorization, api-key, cookie, set-cookie, x-admin-key, adminKey, virtualKey, and masterKey', () => {
+    const redacted = redactLogEntry({
+      headers: {
+        'Proxy-Authorization': 'Basic dXNlcjpwYXNz',
+        'Api-Key': 'raw-api-key',
+        Cookie: 'session=abc123',
+        'Set-Cookie': 'session=xyz789; HttpOnly',
+        'X-Admin-Key': 'admin-secret',
+      },
+      adminKey: 'admin-val',
+      virtualKey: 'vkey_val12345',
+      masterKey: 'master-val',
+    });
+
+    expect(redacted.headers).toEqual({
+      'proxy-authorization': REDACTED_VALUE,
+      'api-key': REDACTED_VALUE,
+      cookie: REDACTED_VALUE,
+      'set-cookie': REDACTED_VALUE,
+      'x-admin-key': REDACTED_VALUE,
+    });
+    expect(redacted.adminKey).toBe(REDACTED_VALUE);
+    expect(redacted.virtualKey).toBe(REDACTED_VALUE);
+    expect(redacted.masterKey).toBe(REDACTED_VALUE);
+
+    const inline = redactString(
+      'proxy-authorization: secret1 api-key=secret2 cookie=secret3 set-cookie: secret4 x-admin-key=secret5 adminKey=secret6 virtualKey: secret7 master_key=secret8',
+    );
+    for (let i = 1; i <= 8; i += 1) {
+      expect(inline).not.toContain(`secret${i}`);
+    }
+  });
+
+  it('distinguishes shared non-circular references from true cycles', () => {
+    const shared = { ok: true, apiKey: 'vkey_shared12345' };
+    const withShared = redactValue({ first: shared, second: shared }) as {
+      first: Record<string, unknown>;
+      second: Record<string, unknown>;
+    };
+    expect(withShared.first).toEqual({ ok: true, apiKey: REDACTED_VALUE });
+    expect(withShared.second).toEqual({ ok: true, apiKey: REDACTED_VALUE });
+
     const cyclic: Record<string, unknown> = { ok: true };
     cyclic.self = cyclic;
 

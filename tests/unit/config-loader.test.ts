@@ -192,9 +192,36 @@ providers:
     }
   });
 
-  it('validates env config defaults and enforces ADMIN_MASTER_KEY length', () => {
+  it('rejects non-http(s) baseUrl protocols while accepting http and https', () => {
+    const httpConfig = parseGatewayConfigYaml(`
+providers:
+  local:
+    type: openai_compat
+    baseUrl: http://localhost:11434/v1
+    keys:
+      - label: primary
+        apiKey: local-key
+`);
+    expect(httpConfig.providers.local?.baseUrl).toBe('http://localhost:11434/v1');
+
+    for (const badUrl of ['ftp://example.com', 'file:///etc/passwd', 'javascript:alert(1)']) {
+      expect(() =>
+        parseGatewayConfigYaml(`
+providers:
+  bad:
+    type: openai
+    baseUrl: ${badUrl}
+    keys:
+      - label: primary
+        apiKey: k1
+`),
+      ).toThrow(/http:\/\/ or https:\/\//);
+    }
+  });
+
+  it('validates env config defaults and enforces trimmed ADMIN_MASTER_KEY length', () => {
     const valid = loadEnvConfig({
-      ADMIN_MASTER_KEY: 'a'.repeat(32),
+      ADMIN_MASTER_KEY: `  ${'a'.repeat(32)}  `,
       ENCRYPTION_MASTER_KEY: '',
     });
 
@@ -203,9 +230,13 @@ providers:
     expect(valid.LOG_LEVEL).toBe('info');
     expect(valid.DATABASE_PATH).toBe('./data/gateway.sqlite');
     expect(valid.CONFIG_PATH).toBe('./config/gateway.yaml');
+    expect(valid.ADMIN_MASTER_KEY).toBe('a'.repeat(32));
     expect(valid.ENCRYPTION_MASTER_KEY).toBeUndefined();
 
     expect(() => loadEnvConfig({ ADMIN_MASTER_KEY: 'too-short' })).toThrow(
+      /ADMIN_MASTER_KEY must be at least 32 characters/,
+    );
+    expect(() => loadEnvConfig({ ADMIN_MASTER_KEY: ' '.repeat(32) })).toThrow(
       /ADMIN_MASTER_KEY must be at least 32 characters/,
     );
   });

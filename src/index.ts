@@ -14,31 +14,48 @@ function main(): void {
   const config = loadAppConfig();
   const logger = createLogger(config.env.LOG_LEVEL);
   const dbConn = createDatabase(config.env.DATABASE_PATH);
-  runMigrations(dbConn.db);
 
-  const app = createApp({
-    db: dbConn.db,
-    sqlite: dbConn.sqlite,
-    config,
-    logger,
-  });
+  let server: ReturnType<typeof serve>;
+  try {
+    runMigrations(dbConn.db);
 
-  const server = serve(
-    {
-      fetch: app.fetch,
-      hostname: config.env.HOST,
-      port: config.env.PORT,
-    },
-    (info) => {
-      logger.info('server_started', {
-        host: info.address,
-        port: info.port,
-        providersLoaded: Object.keys(config.gateway.providers).length,
-      });
-    },
-  );
+    const app = createApp({
+      db: dbConn.db,
+      sqlite: dbConn.sqlite,
+      config,
+      logger,
+    });
+
+    server = serve(
+      {
+        fetch: app.fetch,
+        hostname: config.env.HOST,
+        port: config.env.PORT,
+      },
+      (info) => {
+        logger.info('server_started', {
+          host: info.address,
+          port: info.port,
+          providersLoaded: Object.keys(config.gateway.providers).length,
+        });
+      },
+    );
+  } catch (error) {
+    dbConn.close();
+    throw error;
+  }
 
   let shuttingDown = false;
+  server.once('error', (error) => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    logger.error('server_error', { error });
+    dbConn.close();
+    process.exit(1);
+  });
+
   const shutdown = (signal: NodeJS.Signals): void => {
     if (shuttingDown) {
       return;

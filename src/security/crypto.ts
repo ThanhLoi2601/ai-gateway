@@ -8,7 +8,7 @@ const AUTH_TAG_LENGTH_BYTES = 16;
 
 const HEX_64_REGEX = /^[0-9a-fA-F]{64}$/;
 const STRICT_BASE64_REGEX = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-const BASE64URL_REGEX = /^[A-Za-z0-9_-]+={0,2}$/;
+const STRICT_BASE64URL_32_BYTES_REGEX = /^[A-Za-z0-9_-]{43}=?$/;
 
 export class CryptoError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -52,9 +52,9 @@ export function parseEncryptionKey(masterKey: string | Buffer): Buffer {
     }
   }
 
-  if (BASE64URL_REGEX.test(trimmed) && (trimmed.includes('-') || trimmed.includes('_'))) {
-    const decoded = Buffer.from(trimmed, 'base64url');
-    const normalizedInput = trimmed.replace(/=+$/, '');
+  if (STRICT_BASE64URL_32_BYTES_REGEX.test(trimmed)) {
+    const normalizedInput = trimmed.endsWith('=') ? trimmed.slice(0, -1) : trimmed;
+    const decoded = Buffer.from(normalizedInput, 'base64url');
     if (decoded.length === KEY_LENGTH_BYTES && decoded.toString('base64url') === normalizedInput) {
       return decoded;
     }

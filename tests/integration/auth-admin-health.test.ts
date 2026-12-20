@@ -376,6 +376,55 @@ describe('healthz, admin API, virtual key auth middleware, and CLI', () => {
     expect(missingRevoke.code).toBe(1);
     expect(missingRevoke.stderr).toContain('not found');
 
+    const emptyBudget = await run([
+      'key',
+      'create',
+      '--name',
+      'bad-budget-empty',
+      '--budget',
+      '',
+      '--db',
+      dbPath,
+    ]);
+    expect(emptyBudget.code).toBe(1);
+    expect(emptyBudget.stderr).toContain('--budget');
+
+    const whitespaceBudget = await run([
+      'key',
+      'create',
+      '--name',
+      'bad-budget-space',
+      '--budget',
+      '   ',
+      '--db',
+      dbPath,
+    ]);
+    expect(whitespaceBudget.code).toBe(1);
+    expect(whitespaceBudget.stderr).toContain('--budget');
+
+    const tooLongName = await run(['key', 'create', '--name', 'x'.repeat(129), '--db', dbPath]);
+    expect(tooLongName.code).toBe(1);
+    expect(tooLongName.stderr).toContain('128');
+
+    const maxNameRun = await run([
+      'key',
+      'create',
+      '--name',
+      'y'.repeat(128),
+      '--budget',
+      '0',
+      '--json',
+      '--db',
+      dbPath,
+    ]);
+    expect(maxNameRun.code).toBe(0);
+    const maxNameCreated = JSON.parse(maxNameRun.stdout) as {
+      name: string;
+      monthlyBudgetUsd: number;
+    };
+    expect(maxNameCreated.name).toBe('y'.repeat(128));
+    expect(maxNameCreated.monthlyBudgetUsd).toBe(0);
+
     const revokeRun = await run(['key', 'revoke', created.id, '--json', '--db', dbPath]);
     expect(revokeRun.code).toBe(0);
     const revoked = JSON.parse(revokeRun.stdout) as { status: string; id: string };

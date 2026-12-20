@@ -6,7 +6,7 @@ export const envSchema = z.object({
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   DATABASE_PATH: z.string().min(1).default('./data/gateway.sqlite'),
   CONFIG_PATH: z.string().min(1).default('./config/gateway.yaml'),
-  ADMIN_MASTER_KEY: z.string().min(32, 'ADMIN_MASTER_KEY must be at least 32 characters'),
+  ADMIN_MASTER_KEY: z.string().trim().min(32, 'ADMIN_MASTER_KEY must be at least 32 characters'),
   ENCRYPTION_MASTER_KEY: z.preprocess(
     (v) => (v === '' ? undefined : v),
     z.string().min(1).optional(),
@@ -20,9 +20,24 @@ export const providerKeySchema = z.object({
   apiKey: z.string().min(1),
 });
 
+const httpUrlSchema = z
+  .string()
+  .url()
+  .refine(
+    (value) => {
+      try {
+        const protocol = new URL(value).protocol;
+        return protocol === 'http:' || protocol === 'https:';
+      } catch {
+        return false;
+      }
+    },
+    { message: 'baseUrl must use http:// or https:// protocol' },
+  );
+
 export const providerConfigSchema = z.object({
   type: providerTypeSchema,
-  baseUrl: z.string().url(),
+  baseUrl: httpUrlSchema,
   supportsStreamIncludeUsage: z.boolean().optional(),
   defaultHeaders: z.record(z.string(), z.string()).optional(),
   keys: z.array(providerKeySchema).min(1),

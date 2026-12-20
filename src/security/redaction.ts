@@ -32,9 +32,23 @@ export const SENSITIVE_FIELD_NAMES: ReadonlySet<string> = new Set([
   'admin_master_key',
   'encryptionmasterkey',
   'encryption_master_key',
+  'adminkey',
+  'admin_key',
+  'virtualkey',
+  'virtual_key',
+  'masterkey',
+  'master_key',
   'authorization',
+  'proxy-authorization',
+  'proxyauthorization',
   'x-api-key',
   'x-goog-api-key',
+  'x-admin-key',
+  'xadminkey',
+  'api-key',
+  'cookie',
+  'set-cookie',
+  'setcookie',
   'xapikey',
   'xgoogapikey',
   // Prompt and completion fields
@@ -63,7 +77,7 @@ const SK_ANT_REGEX = /\bsk-ant-[A-Za-z0-9_-]{8,}/g;
 const SK_REGEX = /\bsk-[A-Za-z0-9_-]{16,}/g;
 const AIZA_REGEX = /\bAIza[0-9A-Za-z_-]{20,}/g;
 const INLINE_HEADER_KV_REGEX =
-  /\b(authorization|x-api-key|x-goog-api-key)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+  /\b(proxy-authorization|authorization|x-api-key|x-goog-api-key|x-admin-key|api-key|set-cookie|cookie|admin[-_]?key|virtual[-_]?key|master[-_]?key)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
 const QUERY_SECRET_REGEX = /([?&](?:key|api_key|apikey|token)=)([^&#\s]+)/gi;
 
 function normalizeFieldName(name: string): string {
@@ -92,9 +106,10 @@ export function redactString(input: string): string {
 }
 
 export function redactHeaders(
-  headers: Headers | Record<string, string | string[] | undefined>,
-): Record<string, string> {
-  const redacted: Record<string, string> = {};
+  headers: Headers | Record<string, unknown>,
+  seen: WeakSet<object> = new WeakSet(),
+): Record<string, unknown> {
+  const redacted: Record<string, unknown> = {};
 
   if (headers instanceof Headers) {
     headers.forEach((value, key) => {
@@ -111,12 +126,16 @@ export function redactHeaders(
       continue;
     }
     const lowerKey = key.toLowerCase();
-    if (SENSITIVE_HEADER_NAMES.has(lowerKey)) {
+    if (SENSITIVE_HEADER_NAMES.has(lowerKey) || isSensitiveFieldName(lowerKey)) {
       redacted[lowerKey] = REDACTED_VALUE;
-    } else if (Array.isArray(value)) {
-      redacted[lowerKey] = redactString(value.join(', '));
-    } else {
+    } else if (typeof value === 'string') {
       redacted[lowerKey] = redactString(value);
+    } else if (Array.isArray(value)) {
+      redacted[lowerKey] = value.every((item): item is string => typeof item === 'string')
+        ? redactString(value.join(', '))
+        : value.map((item) => redactValue(item, seen));
+    } else {
+      redacted[lowerKey] = redactValue(value, seen);
     }
   }
 
@@ -137,38 +156,54 @@ export function redactValue(value: unknown, seen: WeakSet<object> = new WeakSet(
   }
   seen.add(value);
 
-  if (value instanceof Headers) {
-    return redactHeaders(value);
-  }
-
-  if (value instanceof Error) {
-    return {
-      name: value.name,
-      message: redactString(value.message),
-    };
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, seen));
-  }
-
-  const output: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value)) {
-    if (key.toLowerCase() === 'headers' && entry !== null && typeof entry === 'object') {
-      output[key] =
-        entry instanceof Headers
-          ? redactHeaders(entry)
-          : redactHeaders(entry as Record<string, string | string[] | undefined>);
-      continue;
+  try {
+    if (value instanceof Headers) {
+      return redactHeaders(value, seen);
     }
-    if (isSensitiveFieldName(key)) {
-      output[key] = REDACTED_VALUE;
-      continue;
-    }
-    output[key] = redactValue(entry, seen);
-  }
 
-  return output;
+    if (value instanceof Error) {
+      return {
+        name: value.name,
+        message: redactString(value.message),
+      };
+    }
+
+    if (Array.isArray(value)) {
+      return value.map((item) => redactValue(item, seen));
+    }
+
+    const output: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (
+        key.toLowerCase() === 'headers' &&
+        (entry instanceof Headers ||
+          (entry !== null && typeof entry === 'object' && !Array.isArray(entry)))
+      ) {
+        if (entry instanceof Headers) {
+          output[key] = redactHeaders(entry, seen);
+        } else if (seen.has(entry)) {
+          output[key] = '[Circular]';
+        } else {
+          seen.add(entry);
+          try {
+            output[key] = redactHeaders(entry as Record<string, unknown>, seen);
+          } finally {
+            seen.delete(entry);
+          }
+        }
+        continue;
+      }
+      if (isSensitiveFieldName(key)) {
+        output[key] = REDACTED_VALUE;
+        continue;
+      }
+      output[key] = redactValue(entry, seen);
+    }
+
+    return output;
+  } finally {
+    seen.delete(value);
+  }
 }
 
 export function redactLogEntry(entry: Record<string, unknown>): Record<string, unknown> {

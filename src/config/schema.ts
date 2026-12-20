@@ -1,0 +1,120 @@
+import { z } from 'zod';
+
+export const envSchema = z.object({
+  PORT: z.coerce.number().int().min(1).max(65535).default(8787),
+  HOST: z.string().min(1).default('0.0.0.0'),
+  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
+  DATABASE_PATH: z.string().min(1).default('./data/gateway.sqlite'),
+  CONFIG_PATH: z.string().min(1).default('./config/gateway.yaml'),
+  ADMIN_MASTER_KEY: z.string().min(32, 'ADMIN_MASTER_KEY must be at least 32 characters'),
+  ENCRYPTION_MASTER_KEY: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z.string().min(1).optional(),
+  ),
+});
+
+export const providerTypeSchema = z.enum(['openai', 'anthropic', 'gemini', 'openai_compat']);
+
+export const providerKeySchema = z.object({
+  label: z.string().min(1),
+  apiKey: z.string().min(1),
+});
+
+export const providerConfigSchema = z.object({
+  type: providerTypeSchema,
+  baseUrl: z.string().url(),
+  supportsStreamIncludeUsage: z.boolean().optional(),
+  defaultHeaders: z.record(z.string(), z.string()).optional(),
+  keys: z.array(providerKeySchema).min(1),
+});
+
+export const aliasTargetSchema = z.object({
+  provider: z.string().min(1),
+  model: z.string().min(1),
+});
+
+export const aliasConfigSchema = z.object({
+  targets: z.array(aliasTargetSchema).min(1),
+});
+
+export const serverConfigSchema = z
+  .object({
+    requestTimeoutMs: z.number().int().positive().default(120000),
+    connectTimeoutMs: z.number().int().positive().default(15000),
+    defaultMaxTokens: z.number().int().positive().default(4096),
+  })
+  .default({});
+
+export const resilienceConfigSchema = z
+  .object({
+    rateLimitCooldownMs: z.number().int().positive().default(30000),
+    maxCooldownMs: z.number().int().positive().default(300000),
+    consecutiveErrorsToTrip: z.number().int().positive().default(3),
+    circuitOpenMs: z.number().int().positive().default(30000),
+  })
+  .default({});
+
+export const gatewayConfigSchema = z
+  .object({
+    server: serverConfigSchema,
+    resilience: resilienceConfigSchema,
+    providers: z.record(z.string().min(1), providerConfigSchema).default({}),
+    aliases: z.record(z.string().min(1), aliasConfigSchema).default({}),
+    allowDirectProviderPrefix: z.boolean().default(true),
+  })
+  .superRefine((config, ctx) => {
+    if (config.resilience.maxCooldownMs < config.resilience.rateLimitCooldownMs) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['resilience', 'maxCooldownMs'],
+        message: 'maxCooldownMs must be greater than or equal to rateLimitCooldownMs',
+      });
+    }
+
+    for (const [providerId, provider] of Object.entries(config.providers)) {
+      const seenLabels = new Set<string>();
+      for (let i = 0; i < provider.keys.length; i += 1) {
+        const key = provider.keys[i];
+        if (!key) {
+          continue;
+        }
+        if (seenLabels.has(key.label)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['providers', providerId, 'keys', i, 'label'],
+            message: `Duplicate key label "${key.label}" in provider "${providerId}"`,
+          });
+        }
+        seenLabels.add(key.label);
+      }
+    }
+
+    for (const [aliasName, alias] of Object.entries(config.aliases)) {
+      for (let i = 0; i < alias.targets.length; i += 1) {
+        const target = alias.targets[i];
+        if (!target) {
+          continue;
+        }
+        if (!Object.hasOwn(config.providers, target.provider)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['aliases', aliasName, 'targets', i, 'provider'],
+            message: `Unknown provider "${target.provider}" referenced by alias "${aliasName}"`,
+          });
+        }
+      }
+    }
+  });
+
+export type EnvConfig = z.infer<typeof envSchema>;
+export type ProviderType = z.infer<typeof providerTypeSchema>;
+export type ProviderKeyConfig = z.infer<typeof providerKeySchema>;
+export type ProviderConfig = z.infer<typeof providerConfigSchema>;
+export type AliasTargetConfig = z.infer<typeof aliasTargetSchema>;
+export type AliasConfig = z.infer<typeof aliasConfigSchema>;
+export type GatewayConfig = z.infer<typeof gatewayConfigSchema>;
+
+export interface AppConfig {
+  env: EnvConfig;
+  gateway: GatewayConfig;
+}

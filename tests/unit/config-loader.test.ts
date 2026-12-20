@@ -1,0 +1,212 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  ConfigError,
+  loadEnvConfig,
+  loadGatewayConfig,
+  parseGatewayConfigYaml,
+  resolveEnvReferences,
+} from '../../src/config/loader.js';
+
+const EXAMPLE_CONFIG_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../config/gateway.example.yaml',
+);
+
+describe('config loader', () => {
+  it('loads and validates config/gateway.example.yaml with env references resolved', () => {
+    const mockEnv: NodeJS.ProcessEnv = {
+      ANTHROPIC_KEY_1: 'sk-ant-test-primary-123456',
+      ANTHROPIC_KEY_2: 'sk-ant-test-backup-123456',
+      GEMINI_KEY_1: 'AIzaTestGeminiKey123456789012345',
+      OPENAI_KEY_1: 'sk-test-openai-key-1234567890',
+      OPENCODE_ZEN_KEY_1: 'sk-test-opencode-zen-123456789',
+    };
+
+    const config = loadGatewayConfig(EXAMPLE_CONFIG_PATH, mockEnv);
+
+    expect(config.server.requestTimeoutMs).toBe(120000);
+    expect(config.server.connectTimeoutMs).toBe(15000);
+    expect(config.server.defaultMaxTokens).toBe(4096);
+    expect(config.resilience.rateLimitCooldownMs).toBe(30000);
+    expect(config.resilience.maxCooldownMs).toBe(300000);
+    expect(config.allowDirectProviderPrefix).toBe(true);
+    expect(Object.keys(config.providers)).toEqual([
+      'anthropic',
+      'gemini',
+      'openai',
+      'opencode-zen',
+      'ollama-local',
+    ]);
+    expect(config.providers.anthropic?.keys[0]?.apiKey).toBe('sk-ant-test-primary-123456');
+    expect(config.providers.anthropic?.keys[1]?.apiKey).toBe('sk-ant-test-backup-123456');
+    expect(config.providers['ollama-local']?.keys[0]?.apiKey).toBe('ollama');
+    expect(config.aliases.smart?.targets).toHaveLength(3);
+  });
+
+  it('recursively resolves env: references without mutating input', () => {
+    const input = {
+      top: 'env:TOP_VAL',
+      nested: {
+        list: ['literal', 'env:ITEM_VAL'],
+      },
+    };
+    const resolved = resolveEnvReferences(input, {
+      TOP_VAL: 'resolved-top',
+      ITEM_VAL: 'resolved-item',
+    });
+
+    expect(resolved).toEqual({
+      top: 'resolved-top',
+      nested: {
+        list: ['literal', 'resolved-item'],
+      },
+    });
+    expect(input.top).toBe('env:TOP_VAL');
+    expect(input.nested.list[1]).toBe('env:ITEM_VAL');
+  });
+
+  it('throws ConfigError on missing or empty env references', () => {
+    expect(() =>
+      resolveEnvReferences(
+        { providers: { openai: { keys: [{ apiKey: 'env:MISSING_KEY' }] } } },
+        {},
+      ),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      resolveEnvReferences(
+        { apiKey: 'env:EMPTY_KEY' },
+        {
+          EMPTY_KEY: '',
+        },
+      ),
+    ).toThrow(/EMPTY_KEY/);
+  });
+
+  it('throws ConfigError on invalid env: reference syntax', () => {
+    expect(() => resolveEnvReferences({ apiKey: 'env:' }, {})).toThrow(ConfigError);
+    expect(() => resolveEnvReferences({ apiKey: 'env:123-BAD' }, {})).toThrow(ConfigError);
+  });
+
+  it('applies defaults for omitted server, resilience, and allowDirectProviderPrefix fields', () => {
+    const config = parseGatewayConfigYaml(`
+providers:
+  openai:
+    type: openai
+    baseUrl: https://api.openai.com/v1
+    keys:
+      - label: primary
+        apiKey: literal-key
+`);
+
+    expect(config.server).toEqual({
+      requestTimeoutMs: 120000,
+      connectTimeoutMs: 15000,
+      defaultMaxTokens: 4096,
+    });
+    expect(config.resilience).toEqual({
+      rateLimitCooldownMs: 30000,
+      maxCooldownMs: 300000,
+      consecutiveErrorsToTrip: 3,
+      circuitOpenMs: 30000,
+    });
+    expect(config.aliases).toEqual({});
+    expect(config.allowDirectProviderPrefix).toBe(true);
+  });
+
+  it('rejects unknown alias providers, duplicate key labels, invalid URLs, and bad cooldowns', () => {
+    expect(() =>
+      parseGatewayConfigYaml(`
+providers:
+  openai:
+    type: openai
+    baseUrl: https://api.openai.com/v1
+    keys:
+      - label: primary
+        apiKey: k1
+aliases:
+  smart:
+    targets:
+      - provider: missing-provider
+        model: test-model
+`),
+    ).toThrow(/missing-provider/);
+
+    expect(() =>
+      parseGatewayConfigYaml(`
+providers:
+  openai:
+    type: openai
+    baseUrl: https://api.openai.com/v1
+    keys:
+      - label: dup
+        apiKey: k1
+      - label: dup
+        apiKey: k2
+`),
+    ).toThrow(/Duplicate key label/);
+
+    expect(() =>
+      parseGatewayConfigYaml(`
+providers:
+  openai:
+    type: openai
+    baseUrl: not-a-url
+    keys:
+      - label: primary
+        apiKey: k1
+`),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      parseGatewayConfigYaml(`
+resilience:
+  rateLimitCooldownMs: 60000
+  maxCooldownMs: 10000
+providers: {}
+`),
+    ).toThrow(/maxCooldownMs/);
+  });
+
+  it('never leaks resolved secret values inside validation error messages', () => {
+    const secret = 'super-secret-value-never-log-me-987654';
+    try {
+      parseGatewayConfigYaml(
+        `
+providers:
+  openai:
+    type: openai
+    baseUrl: invalid-url
+    keys:
+      - label: primary
+        apiKey: env:OPENAI_KEY_1
+`,
+        { OPENAI_KEY_1: secret },
+      );
+      expect.unreachable('Expected ConfigError to be thrown');
+    } catch (error) {
+      expect(error).toBeInstanceOf(ConfigError);
+      expect((error as Error).message).not.toContain(secret);
+    }
+  });
+
+  it('validates env config defaults and enforces ADMIN_MASTER_KEY length', () => {
+    const valid = loadEnvConfig({
+      ADMIN_MASTER_KEY: 'a'.repeat(32),
+      ENCRYPTION_MASTER_KEY: '',
+    });
+
+    expect(valid.PORT).toBe(8787);
+    expect(valid.HOST).toBe('0.0.0.0');
+    expect(valid.LOG_LEVEL).toBe('info');
+    expect(valid.DATABASE_PATH).toBe('./data/gateway.sqlite');
+    expect(valid.CONFIG_PATH).toBe('./config/gateway.yaml');
+    expect(valid.ENCRYPTION_MASTER_KEY).toBeUndefined();
+
+    expect(() => loadEnvConfig({ ADMIN_MASTER_KEY: 'too-short' })).toThrow(
+      /ADMIN_MASTER_KEY must be at least 32 characters/,
+    );
+  });
+});

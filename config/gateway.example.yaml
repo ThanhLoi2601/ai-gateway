@@ -1,0 +1,77 @@
+server:
+  requestTimeoutMs: 120000
+  connectTimeoutMs: 15000
+  defaultMaxTokens: 4096
+
+resilience:
+  rateLimitCooldownMs: 30000
+  maxCooldownMs: 300000
+  consecutiveErrorsToTrip: 3
+  circuitOpenMs: 30000
+
+providers:
+  anthropic:
+    type: anthropic
+    baseUrl: https://api.anthropic.com
+    keys:
+      - label: anthropic-primary
+        apiKey: env:ANTHROPIC_KEY_1
+      - label: anthropic-backup
+        apiKey: env:ANTHROPIC_KEY_2
+
+  gemini:
+    type: gemini
+    baseUrl: https://generativelanguage.googleapis.com
+    keys:
+      - label: gemini-primary
+        apiKey: env:GEMINI_KEY_1
+
+  openai:
+    type: openai
+    baseUrl: https://api.openai.com/v1
+    keys:
+      - label: openai-primary
+        apiKey: env:OPENAI_KEY_1
+
+  opencode-zen:
+    type: openai_compat
+    baseUrl: https://opencode.ai/zen/v1
+    supportsStreamIncludeUsage: true
+    keys:
+      - label: opencode-zen-1
+        apiKey: env:OPENCODE_ZEN_KEY_1
+
+  ollama-local:
+    type: openai_compat
+    baseUrl: http://host.docker.internal:11434/v1
+    supportsStreamIncludeUsage: false
+    keys:
+      - label: ollama
+        apiKey: ollama
+
+aliases:
+  smart:
+    targets:
+      - provider: anthropic
+        model: claude-sonnet-4-5
+      - provider: gemini
+        model: gemini-2.5-pro
+      - provider: openai
+        model: gpt-4.1
+
+  fast:
+    targets:
+      - provider: gemini
+        model: gemini-2.5-flash
+      - provider: openai
+        model: gpt-4.1-mini
+
+  code:
+    targets:
+      - provider: anthropic
+        model: claude-sonnet-4-5
+      - provider: opencode-zen
+        model: claude-sonnet-4-5
+
+# Allow calling directly with "<provider>/<model>" (e.g. "gemini/gemini-2.5-pro")
+allowDirectProviderPrefix: true

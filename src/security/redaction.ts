@@ -1,0 +1,223 @@
+import type { EnvConfig } from '../config/schema.js';
+
+export const REDACTED_VALUE = '[REDACTED]';
+
+export const SENSITIVE_HEADER_NAMES: ReadonlySet<string> = new Set([
+  'authorization',
+  'proxy-authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'api-key',
+  'x-admin-key',
+  'cookie',
+  'set-cookie',
+]);
+
+export const SENSITIVE_FIELD_NAMES: ReadonlySet<string> = new Set([
+  // Secret fields
+  'apikey',
+  'api_key',
+  'keyhash',
+  'key_hash',
+  'encryptedsecret',
+  'encrypted_secret',
+  'secret',
+  'password',
+  'token',
+  'accesstoken',
+  'access_token',
+  'refreshtoken',
+  'refresh_token',
+  'adminmasterkey',
+  'admin_master_key',
+  'encryptionmasterkey',
+  'encryption_master_key',
+  'authorization',
+  'x-api-key',
+  'x-goog-api-key',
+  'xapikey',
+  'xgoogapikey',
+  // Prompt and completion fields
+  'messages',
+  'prompt',
+  'prompts',
+  'content',
+  'completion',
+  'completions',
+  'system',
+  'systeminstruction',
+  'system_instruction',
+  'input',
+  'contents',
+  'choices',
+  'delta',
+  'text',
+  'thinking',
+  'candidates',
+]);
+
+const BEARER_REGEX = /\b(Bearer)\s+[^\s,;'"<>]+/gi;
+const BASIC_REGEX = /\b(Basic)\s+[^\s,;'"<>]+/gi;
+const VKEY_REGEX = /\bvkey_[A-Za-z0-9_-]{4,}/g;
+const SK_ANT_REGEX = /\bsk-ant-[A-Za-z0-9_-]{8,}/g;
+const SK_REGEX = /\bsk-[A-Za-z0-9_-]{16,}/g;
+const AIZA_REGEX = /\bAIza[0-9A-Za-z_-]{20,}/g;
+const INLINE_HEADER_KV_REGEX =
+  /\b(authorization|x-api-key|x-goog-api-key)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+const QUERY_SECRET_REGEX = /([?&](?:key|api_key|apikey|token)=)([^&#\s]+)/gi;
+
+function normalizeFieldName(name: string): string {
+  return name.toLowerCase();
+}
+
+export function isSensitiveFieldName(name: string): boolean {
+  const normalized = normalizeFieldName(name);
+  if (SENSITIVE_FIELD_NAMES.has(normalized) || SENSITIVE_HEADER_NAMES.has(normalized)) {
+    return true;
+  }
+  const stripped = normalized.replace(/[-_]/g, '');
+  return SENSITIVE_FIELD_NAMES.has(stripped);
+}
+
+export function redactString(input: string): string {
+  return input
+    .replace(BEARER_REGEX, `$1 ${REDACTED_VALUE}`)
+    .replace(BASIC_REGEX, `$1 ${REDACTED_VALUE}`)
+    .replace(INLINE_HEADER_KV_REGEX, `$1$2 ${REDACTED_VALUE}`)
+    .replace(QUERY_SECRET_REGEX, `$1${REDACTED_VALUE}`)
+    .replace(VKEY_REGEX, REDACTED_VALUE)
+    .replace(SK_ANT_REGEX, REDACTED_VALUE)
+    .replace(SK_REGEX, REDACTED_VALUE)
+    .replace(AIZA_REGEX, REDACTED_VALUE);
+}
+
+export function redactHeaders(
+  headers: Headers | Record<string, string | string[] | undefined>,
+): Record<string, string> {
+  const redacted: Record<string, string> = {};
+
+  if (headers instanceof Headers) {
+    headers.forEach((value, key) => {
+      const lowerKey = key.toLowerCase();
+      redacted[lowerKey] = SENSITIVE_HEADER_NAMES.has(lowerKey)
+        ? REDACTED_VALUE
+        : redactString(value);
+    });
+    return redacted;
+  }
+
+  for (const [key, value] of Object.entries(headers)) {
+    if (value === undefined) {
+      continue;
+    }
+    const lowerKey = key.toLowerCase();
+    if (SENSITIVE_HEADER_NAMES.has(lowerKey)) {
+      redacted[lowerKey] = REDACTED_VALUE;
+    } else if (Array.isArray(value)) {
+      redacted[lowerKey] = redactString(value.join(', '));
+    } else {
+      redacted[lowerKey] = redactString(value);
+    }
+  }
+
+  return redacted;
+}
+
+export function redactValue(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
+  if (typeof value === 'string') {
+    return redactString(value);
+  }
+
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+
+  if (seen.has(value)) {
+    return '[Circular]';
+  }
+  seen.add(value);
+
+  if (value instanceof Headers) {
+    return redactHeaders(value);
+  }
+
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      message: redactString(value.message),
+    };
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item, seen));
+  }
+
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (key.toLowerCase() === 'headers' && entry !== null && typeof entry === 'object') {
+      output[key] =
+        entry instanceof Headers
+          ? redactHeaders(entry)
+          : redactHeaders(entry as Record<string, string | string[] | undefined>);
+      continue;
+    }
+    if (isSensitiveFieldName(key)) {
+      output[key] = REDACTED_VALUE;
+      continue;
+    }
+    output[key] = redactValue(entry, seen);
+  }
+
+  return output;
+}
+
+export function redactLogEntry(entry: Record<string, unknown>): Record<string, unknown> {
+  return redactValue(entry) as Record<string, unknown>;
+}
+
+const LOG_LEVEL_WEIGHT: Record<EnvConfig['LOG_LEVEL'], number> = {
+  debug: 10,
+  info: 20,
+  warn: 30,
+  error: 40,
+};
+
+export interface Logger {
+  debug: (message: string, fields?: Record<string, unknown>) => void;
+  info: (message: string, fields?: Record<string, unknown>) => void;
+  warn: (message: string, fields?: Record<string, unknown>) => void;
+  error: (message: string, fields?: Record<string, unknown>) => void;
+}
+
+export function createLogger(
+  level: EnvConfig['LOG_LEVEL'],
+  sink: (line: string) => void = (line) => {
+    process.stdout.write(`${line}\n`);
+  },
+): Logger {
+  const minWeight = LOG_LEVEL_WEIGHT[level];
+
+  const write = (
+    entryLevel: EnvConfig['LOG_LEVEL'],
+    message: string,
+    fields?: Record<string, unknown>,
+  ): void => {
+    if (LOG_LEVEL_WEIGHT[entryLevel] < minWeight) {
+      return;
+    }
+    const payload = redactLogEntry({
+      ts: new Date().toISOString(),
+      level: entryLevel,
+      msg: message,
+      ...fields,
+    });
+    sink(JSON.stringify(payload));
+  };
+
+  return {
+    debug: (message, fields) => write('debug', message, fields),
+    info: (message, fields) => write('info', message, fields),
+    warn: (message, fields) => write('warn', message, fields),
+    error: (message, fields) => write('error', message, fields),
+  };
+}

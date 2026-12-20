@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { parseOpenAIChatRequest } from '../../src/adapters/inbound/openai-chat.js';
 import {
   GeminiUpstreamAdapter,
   buildGeminiRequestBody,
@@ -617,5 +618,291 @@ describe('GeminiUpstreamAdapter (golden fixtures & schema sanitizer)', () => {
         additionalProperties: false,
       }),
     ).toBeUndefined();
+
+    // Nit 1: oneOf normalized to anyOf, nullable with >= 3 branches, and tuple items
+    expect(
+      sanitizeGeminiSchema({
+        type: 'object',
+        properties: {
+          choice: {
+            oneOf: [{ type: 'string' }, { type: 'integer' }],
+          },
+          nullableUnion: {
+            anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'null' }],
+          },
+          nullableOneOf: {
+            oneOf: [{ type: 'boolean' }, { type: 'null' }],
+          },
+          pairTuple: {
+            type: 'array',
+            items: [{ type: 'string' }, { type: 'number' }],
+          },
+          singleTuple: {
+            type: 'array',
+            items: [{ type: 'integer' }],
+          },
+        },
+      }),
+    ).toEqual({
+      type: 'object',
+      properties: {
+        choice: {
+          anyOf: [{ type: 'string' }, { type: 'integer' }],
+        },
+        nullableUnion: {
+          anyOf: [{ type: 'string' }, { type: 'number' }],
+          nullable: true,
+        },
+        nullableOneOf: {
+          type: 'boolean',
+          nullable: true,
+        },
+        pairTuple: {
+          type: 'array',
+          items: {
+            anyOf: [{ type: 'string' }, { type: 'number' }],
+          },
+        },
+        singleTuple: {
+          type: 'array',
+          items: { type: 'integer' },
+        },
+      },
+    });
+  });
+
+  it('unwraps OpenAI response_format json_schema wrapper and omits toolConfig when no tools are provided', () => {
+    const parsed = parseOpenAIChatRequest(
+      {
+        model: 'gemini/gemini-2.5-pro',
+        messages: [{ role: 'user', content: 'Return structured weather info.' }],
+        tool_choice: 'none',
+        response_format: {
+          type: 'json_schema',
+          json_schema: {
+            name: 'weather_report',
+            strict: true,
+            schema: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                city: { type: 'string' },
+                tempC: { type: 'number' },
+              },
+              required: ['city', 'tempC'],
+            },
+          },
+        },
+      },
+      'gem-json-schema-1',
+    );
+
+    const body = buildGeminiRequestBody(parsed.canonicalRequest);
+    expect(body.toolConfig).toBeUndefined();
+    expect(body.generationConfig).toEqual({
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: 'object',
+        properties: {
+          city: { type: 'string' },
+          tempC: { type: 'number' },
+        },
+        required: ['city', 'tempC'],
+      },
+    });
+
+    const autoNoTools = buildGeminiRequestBody({
+      requestId: 'gem-no-tools',
+      model: 'gemini-2.5-pro',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      toolChoice: 'auto',
+      stream: false,
+    });
+    expect(autoNoTools.toolConfig).toBeUndefined();
+  });
+
+  it('maps 400 API_KEY_INVALID/API_KEY_EXPIRED to auth_error and unknown 4xx (e.g. 409) to client_error', async () => {
+    for (const reason of ['API_KEY_INVALID', 'API_KEY_EXPIRED']) {
+      let caught: unknown;
+      try {
+        await adapter.invoke(
+          {
+            requestId: `gem-key-${reason}`,
+            model: 'gemini-2.5-pro',
+            messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+            stream: false,
+          },
+          {
+            providerId: 'gemini',
+            providerConfig: GEMINI_PROVIDER,
+            credential: { label: 'primary', apiKey: 'AIzaSyTest' },
+            serverConfig: DEFAULT_SERVER_CONFIG,
+            signal: new AbortController().signal,
+            fetchImpl: async () =>
+              new Response(
+                JSON.stringify({
+                  error: {
+                    code: 400,
+                    message: 'API key not valid.',
+                    status: 'INVALID_ARGUMENT',
+                    details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason }],
+                  },
+                }),
+                { status: 400 },
+              ),
+          },
+        );
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(GatewayError);
+      expect(caught).toMatchObject({
+        status: 502,
+        type: 'authentication_error',
+        code: 'upstream_authentication_error',
+        failureKind: 'auth_error',
+        upstreamStatus: 400,
+      });
+      const decision = classifyRetryability(caught);
+      expect(decision.retryable).toBe(true);
+      expect(decision.rotateSameProvider).toBe(true);
+      expect(decision.fallbackNextTarget).toBe(true);
+    }
+
+    let conflictCaught: unknown;
+    try {
+      await adapter.invoke(
+        {
+          requestId: 'gem-err-409',
+          model: 'gemini-2.5-pro',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          stream: false,
+        },
+        {
+          providerId: 'gemini',
+          providerConfig: GEMINI_PROVIDER,
+          credential: { label: 'primary', apiKey: 'AIzaSyTest' },
+          serverConfig: DEFAULT_SERVER_CONFIG,
+          signal: new AbortController().signal,
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                error: { code: 409, message: 'Resource already exists', status: 'ALREADY_EXISTS' },
+              }),
+              { status: 409 },
+            ),
+        },
+      );
+    } catch (error) {
+      conflictCaught = error;
+    }
+
+    expect(conflictCaught).toBeInstanceOf(GatewayError);
+    expect(conflictCaught).toMatchObject({
+      status: 400,
+      type: 'invalid_request_error',
+      code: 'already_exists',
+      failureKind: 'client_error',
+      upstreamStatus: 409,
+    });
+    expect(classifyRetryability(conflictCaught).retryable).toBe(false);
+  });
+
+  it('ignores empty usageMetadata chunks and maps promptFeedback.blockReason to content_filter', async () => {
+    const emptyUsageSse = [
+      'data: {"responseId":"gem_u1","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"Hi"}]},"index":0}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":10}}',
+      '',
+      'data: {"responseId":"gem_u1","modelVersion":"gemini-2.5-pro","candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"finishReason":"STOP","index":0}],"usageMetadata":{}}',
+      '',
+    ].join('\n');
+
+    const stream = await adapter.invokeStream(
+      {
+        requestId: 'gem-empty-usage',
+        model: 'gemini-2.5-pro',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        stream: true,
+      },
+      {
+        providerId: 'gemini',
+        providerConfig: GEMINI_PROVIDER,
+        credential: { label: 'primary', apiKey: 'AIzaSyTest' },
+        serverConfig: DEFAULT_SERVER_CONFIG,
+        signal: new AbortController().signal,
+        fetchImpl: async () => new Response(emptyUsageSse, { status: 200 }),
+      },
+    );
+
+    const usageEvents: CanonicalStreamEvent[] = [];
+    for await (const event of stream) {
+      if (event.type === 'usage') {
+        usageEvents.push(event);
+      }
+    }
+    expect(usageEvents).toEqual([
+      {
+        type: 'usage',
+        usage: { inputTokens: 50, outputTokens: 10 },
+      },
+    ]);
+
+    // Non-stream promptFeedback.blockReason with empty candidates
+    const blockedNonStream = await adapter.invoke(
+      {
+        requestId: 'gem-block-nonstream',
+        model: 'gemini-2.5-pro',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'blocked' }] }],
+        stream: false,
+      },
+      {
+        providerId: 'gemini',
+        providerConfig: GEMINI_PROVIDER,
+        credential: { label: 'primary', apiKey: 'AIzaSyTest' },
+        serverConfig: DEFAULT_SERVER_CONFIG,
+        signal: new AbortController().signal,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              responseId: 'gem_blocked_1',
+              modelVersion: 'gemini-2.5-pro',
+              candidates: [],
+              promptFeedback: { blockReason: 'SAFETY' },
+            }),
+            { status: 200 },
+          ),
+      },
+    );
+    expect(blockedNonStream.finishReason).toBe('content_filter');
+
+    // Streaming promptFeedback.blockReason with empty candidates
+    const blockedStream = await adapter.invokeStream(
+      {
+        requestId: 'gem-block-stream',
+        model: 'gemini-2.5-pro',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'blocked' }] }],
+        stream: true,
+      },
+      {
+        providerId: 'gemini',
+        providerConfig: GEMINI_PROVIDER,
+        credential: { label: 'primary', apiKey: 'AIzaSyTest' },
+        serverConfig: DEFAULT_SERVER_CONFIG,
+        signal: new AbortController().signal,
+        fetchImpl: async () =>
+          new Response(
+            'data: {"responseId":"gem_blocked_2","modelVersion":"gemini-2.5-pro","candidates":[],"promptFeedback":{"blockReason":"SAFETY"}}\n\n',
+            { status: 200 },
+          ),
+      },
+    );
+    const blockedEvents: CanonicalStreamEvent[] = [];
+    for await (const event of blockedStream) {
+      blockedEvents.push(event);
+    }
+    expect(blockedEvents[blockedEvents.length - 1]).toEqual({
+      type: 'done',
+      finishReason: 'content_filter',
+    });
   });
 });

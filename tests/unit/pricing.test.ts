@@ -83,10 +83,11 @@ describe('PricingService', () => {
   it('bills Gemini reasoningTokens at output rate without double-counting OpenAI, and enforces prefix boundaries', () => {
     const service = new PricingService();
 
-    // Prefix boundaries: o3 must NOT match o300, gpt-4.1 must NOT match gpt-4.10
+    // Prefix boundaries: o3 must NOT match o300 or o3.5, gpt-4.1 must NOT match gpt-4.10
     expect(service.findPricing('openai', 'o3')?.modelPattern).toBe('o3');
     expect(service.findPricing('openai', 'o3-2025-04-16')?.modelPattern).toBe('o3');
     expect(service.findPricing('openai', 'o300')).toBeUndefined();
+    expect(service.findPricing('openai', 'o3.5')).toBeUndefined();
     expect(service.findPricing('openai', 'gpt-4.10')).toBeUndefined();
     expect(service.findPricing('gemini', 'gemini-2.5-pro-preview-05-06')?.modelPattern).toBe(
       'gemini-2.5-pro',

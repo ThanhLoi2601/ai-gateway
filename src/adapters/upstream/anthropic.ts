@@ -26,7 +26,7 @@ const DATA_URL_REGEX = /^data:([^;,]+);base64,(.+)$/;
 type TrackedBlock =
   | { kind: 'text' }
   | { kind: 'thinking' }
-  | { kind: 'tool_use'; toolIndex: number };
+  | { kind: 'tool_use'; toolIndex: number; hasArguments: boolean };
 
 interface AnthropicMessagePayload {
   role: 'user' | 'assistant';
@@ -206,7 +206,7 @@ export function buildAnthropicRequestBody(
     if (message.role === 'user') {
       const blocks: Array<Record<string, unknown>> = [];
       for (const block of message.content) {
-        if (block.type === 'text') {
+        if (block.type === 'text' && block.text.length > 0) {
           blocks.push(mapTextBlock(block));
         } else if (block.type === 'image_url') {
           blocks.push(mapImageBlock(block));
@@ -220,13 +220,6 @@ export function buildAnthropicRequestBody(
 
     // assistant role
     const blocks: Array<Record<string, unknown>> = [];
-    const hasNonTextContent = message.content.some(
-      (block) =>
-        block.type === 'tool_use' ||
-        (block.type === 'thinking' &&
-          typeof block.signature === 'string' &&
-          block.signature.length > 0),
-    );
     for (const block of message.content) {
       if (block.type === 'thinking') {
         if (typeof block.signature === 'string' && block.signature.length > 0) {
@@ -236,10 +229,8 @@ export function buildAnthropicRequestBody(
             signature: block.signature,
           });
         }
-      } else if (block.type === 'text') {
-        if (block.text.length > 0 || !hasNonTextContent) {
-          blocks.push(mapTextBlock(block));
-        }
+      } else if (block.type === 'text' && block.text.length > 0) {
+        blocks.push(mapTextBlock(block));
       } else if (block.type === 'tool_use') {
         blocks.push({
           type: 'tool_use',
@@ -301,7 +292,7 @@ export function buildAnthropicRequestBody(
     });
   }
 
-  if (request.toolChoice !== undefined && (hasTools || request.toolChoice === 'none')) {
+  if (hasTools && request.toolChoice !== undefined) {
     if (request.toolChoice === 'auto') {
       body.tool_choice = { type: 'auto' };
     } else if (request.toolChoice === 'required') {
@@ -438,6 +429,20 @@ function mapAnthropicErrorPayload(
       model,
       credentialLabel,
       upstreamStatus: httpStatus ?? 404,
+    });
+  }
+
+  if (httpStatus !== undefined && httpStatus >= 400 && httpStatus < 500) {
+    return new GatewayError({
+      message: errMessage ?? `Upstream provider client error (HTTP ${httpStatus})`,
+      status: 400,
+      type: 'invalid_request_error',
+      code: errType ?? 'upstream_client_error',
+      failureKind: 'client_error',
+      providerId,
+      model,
+      credentialLabel,
+      upstreamStatus: httpStatus,
     });
   }
 
@@ -755,6 +760,14 @@ export class AnthropicUpstreamAdapter implements UpstreamAdapter {
       const closeOpenTools = function* (): Generator<CanonicalStreamEvent> {
         for (const tracked of blocks.values()) {
           if (tracked.kind === 'tool_use') {
+            if (!tracked.hasArguments) {
+              tracked.hasArguments = true;
+              yield {
+                type: 'tool_call_delta',
+                index: tracked.toolIndex,
+                argumentsDelta: '{}',
+              };
+            }
             yield { type: 'tool_call_end', index: tracked.toolIndex };
           }
         }
@@ -826,7 +839,13 @@ export class AnthropicUpstreamAdapter implements UpstreamAdapter {
             if (contentBlock.type === 'tool_use') {
               const toolIndex = nextToolIndex;
               nextToolIndex += 1;
-              blocks.set(blockIndex, { kind: 'tool_use', toolIndex });
+              const hasInitialInput =
+                isRecord(contentBlock.input) && Object.keys(contentBlock.input).length > 0;
+              blocks.set(blockIndex, {
+                kind: 'tool_use',
+                toolIndex,
+                hasArguments: hasInitialInput,
+              });
               const id =
                 typeof contentBlock.id === 'string' && contentBlock.id.length > 0
                   ? contentBlock.id
@@ -838,7 +857,7 @@ export class AnthropicUpstreamAdapter implements UpstreamAdapter {
                 id,
                 name,
               };
-              if (isRecord(contentBlock.input) && Object.keys(contentBlock.input).length > 0) {
+              if (hasInitialInput && isRecord(contentBlock.input)) {
                 yield {
                   type: 'tool_call_delta',
                   index: toolIndex,
@@ -915,6 +934,7 @@ export class AnthropicUpstreamAdapter implements UpstreamAdapter {
             if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
               const tracked = blocks.get(blockIndex);
               if (tracked?.kind === 'tool_use' && delta.partial_json.length > 0) {
+                tracked.hasArguments = true;
                 yield {
                   type: 'tool_call_delta',
                   index: tracked.toolIndex,
@@ -929,6 +949,14 @@ export class AnthropicUpstreamAdapter implements UpstreamAdapter {
             const blockIndex = typeof parsed.index === 'number' ? parsed.index : 0;
             const tracked = blocks.get(blockIndex);
             if (tracked?.kind === 'tool_use') {
+              if (!tracked.hasArguments) {
+                tracked.hasArguments = true;
+                yield {
+                  type: 'tool_call_delta',
+                  index: tracked.toolIndex,
+                  argumentsDelta: '{}',
+                };
+              }
               yield { type: 'tool_call_end', index: tracked.toolIndex };
             }
             blocks.delete(blockIndex);

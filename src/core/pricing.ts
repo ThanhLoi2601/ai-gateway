@@ -147,7 +147,7 @@ function isProviderType(value: string): value is ProviderType {
   );
 }
 
-const PATTERN_BOUNDARY_CHARS: ReadonlySet<string> = new Set(['-', ':', '@', '_', '.']);
+const PATTERN_BOUNDARY_CHARS: ReadonlySet<string> = new Set(['-', ':', '@', '_']);
 
 function matchesModelPattern(model: string, pattern: string): boolean {
   if (model === pattern) {

@@ -69,8 +69,25 @@ function mapFinishReason(raw: unknown, hasToolCalls: boolean): CanonicalFinishRe
   }
 }
 
+function hasPromptBlockReason(payload: Record<string, unknown>): boolean {
+  return (
+    isRecord(payload.promptFeedback) &&
+    typeof payload.promptFeedback.blockReason === 'string' &&
+    payload.promptFeedback.blockReason.length > 0
+  );
+}
+
 function parseUsageMetadata(raw: unknown): CanonicalUsage | undefined {
   if (!isRecord(raw)) {
+    return undefined;
+  }
+
+  const hasAnyTokenField =
+    typeof raw.promptTokenCount === 'number' ||
+    typeof raw.candidatesTokenCount === 'number' ||
+    typeof raw.cachedContentTokenCount === 'number' ||
+    typeof raw.thoughtsTokenCount === 'number';
+  if (!hasAnyTokenField) {
     return undefined;
   }
 
@@ -174,21 +191,22 @@ function sanitizeSchemaNode(
         const nullBranchCount = branches.filter((branch) => branch.type === 'null').length;
         const nonNullBranches = branches.filter((branch) => branch.type !== 'null');
 
-        if (branches.length === 2 && nullBranchCount === 1 && nonNullBranches[0]) {
+        if (nullBranchCount > 0) {
+          nullable = true;
+        }
+
+        if (nonNullBranches.length === 1 && nonNullBranches[0]) {
           const unwrapped = sanitizeSchemaNode(nonNullBranches[0], defs, seenRefs);
           for (const [uKey, uValue] of Object.entries(unwrapped)) {
             if (!(uKey in out)) {
               out[uKey] = uValue;
             }
           }
-          nullable = true;
-        } else {
-          const sanitizedBranches = branches.map((branch) =>
+        } else if (nonNullBranches.length > 0) {
+          const sanitizedBranches = nonNullBranches.map((branch) =>
             sanitizeSchemaNode(branch, defs, seenRefs),
           );
-          if (sanitizedBranches.length > 0) {
-            out[key] = sanitizedBranches;
-          }
+          out.anyOf = sanitizedBranches;
         }
       }
       continue;
@@ -213,9 +231,14 @@ function sanitizeSchemaNode(
       if (isRecord(value)) {
         out.items = sanitizeSchemaNode(value, defs, seenRefs);
       } else if (Array.isArray(value)) {
-        out.items = value
-          .filter((item): item is Record<string, unknown> => isRecord(item))
-          .map((item) => sanitizeSchemaNode(item, defs, seenRefs));
+        const tupleSchemas = value.filter((item): item is Record<string, unknown> =>
+          isRecord(item),
+        );
+        if (tupleSchemas.length === 1 && tupleSchemas[0]) {
+          out.items = sanitizeSchemaNode(tupleSchemas[0], defs, seenRefs);
+        } else if (tupleSchemas.length > 1) {
+          out.items = sanitizeSchemaNode({ anyOf: tupleSchemas }, defs, seenRefs);
+        }
       }
       continue;
     }
@@ -268,7 +291,8 @@ export function sanitizeGeminiSchema(
   const defs = collectDefs(schema);
   const sanitized = sanitizeSchemaNode(schema, defs, new Set());
 
-  const isObjectRoot = sanitized.type === 'object' || sanitized.type === undefined;
+  const isObjectRoot =
+    sanitized.type === 'object' || (sanitized.type === undefined && !('anyOf' in sanitized));
   if (isObjectRoot) {
     const props = sanitized.properties;
     if (!isRecord(props) || Object.keys(props).length === 0) {
@@ -444,6 +468,7 @@ export function buildGeminiRequestBody(request: CanonicalRequest): Record<string
     body.systemInstruction = { parts: systemParts };
   }
 
+  const hasTools = Boolean(request.tools && request.tools.length > 0);
   if (request.tools && request.tools.length > 0) {
     const functionDeclarations = request.tools.map((tool) => {
       const decl: Record<string, unknown> = {
@@ -461,7 +486,7 @@ export function buildGeminiRequestBody(request: CanonicalRequest): Record<string
     body.tools = [{ functionDeclarations }];
   }
 
-  if (request.toolChoice !== undefined) {
+  if (hasTools && request.toolChoice !== undefined) {
     if (request.toolChoice === 'auto') {
       body.toolConfig = { functionCallingConfig: { mode: 'AUTO' } };
     } else if (request.toolChoice === 'none') {
@@ -496,7 +521,14 @@ export function buildGeminiRequestBody(request: CanonicalRequest): Record<string
       generationConfig.responseMimeType = 'application/json';
     } else if (request.responseFormat.type === 'json_schema') {
       generationConfig.responseMimeType = 'application/json';
-      const sanitizedResponseSchema = sanitizeGeminiSchema(request.responseFormat.jsonSchema);
+      const rawJsonSchema = request.responseFormat.jsonSchema;
+      const targetSchema =
+        isRecord(rawJsonSchema.schema) &&
+        !('type' in rawJsonSchema) &&
+        !('properties' in rawJsonSchema)
+          ? rawJsonSchema.schema
+          : rawJsonSchema;
+      const sanitizedResponseSchema = sanitizeGeminiSchema(targetSchema);
       if (sanitizedResponseSchema !== undefined) {
         generationConfig.responseSchema = sanitizedResponseSchema;
       }
@@ -522,6 +554,22 @@ function unwrapGeminiErrorObject(parsed: unknown): Record<string, unknown> | und
     return parsed.error;
   }
   return undefined;
+}
+
+function hasGeminiApiKeyErrorDetail(errObj: Record<string, unknown>): boolean {
+  if (!Array.isArray(errObj.details)) {
+    return false;
+  }
+  for (const detail of errObj.details) {
+    if (!isRecord(detail) || typeof detail.reason !== 'string') {
+      continue;
+    }
+    const reason = detail.reason.toUpperCase();
+    if (reason === 'API_KEY_INVALID' || reason === 'API_KEY_EXPIRED') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function mapGeminiErrorPayload(
@@ -576,6 +624,20 @@ function mapGeminiErrorPayload(
       model,
       credentialLabel,
       upstreamStatus: rawCode ?? 403,
+    });
+  }
+
+  if ((rawCode === 400 || rawStatus === 'INVALID_ARGUMENT') && hasGeminiApiKeyErrorDetail(errObj)) {
+    return new GatewayError({
+      message: message ?? 'Upstream authentication failed',
+      status: 502,
+      type: 'authentication_error',
+      code: 'upstream_authentication_error',
+      failureKind: 'auth_error',
+      providerId,
+      model,
+      credentialLabel,
+      upstreamStatus: rawCode ?? 400,
     });
   }
 
@@ -646,6 +708,20 @@ function mapGeminiErrorPayload(
       model,
       credentialLabel,
       upstreamStatus: rawCode ?? 504,
+    });
+  }
+
+  if (rawCode !== undefined && rawCode >= 400 && rawCode < 500) {
+    return new GatewayError({
+      message: message ?? `Upstream Gemini client error (HTTP ${rawCode})`,
+      status: 400,
+      type: 'invalid_request_error',
+      code: rawStatus ? rawStatus.toLowerCase() : 'upstream_client_error',
+      failureKind: 'client_error',
+      providerId,
+      model,
+      credentialLabel,
+      upstreamStatus: rawCode,
     });
   }
 
@@ -761,7 +837,10 @@ function parseGeminiResponse(
   }
 
   const hasToolCalls = content.some((block) => block.type === 'tool_use');
-  const finishReason = mapFinishReason(firstCandidate?.finishReason, hasToolCalls);
+  const finishReason =
+    !firstCandidate && hasPromptBlockReason(payload)
+      ? 'content_filter'
+      : mapFinishReason(firstCandidate?.finishReason, hasToolCalls);
   const usage = parseUsageMetadata(payload.usageMetadata) ?? { inputTokens: 0, outputTokens: 0 };
 
   return {
@@ -1042,6 +1121,8 @@ export class GeminiUpstreamAdapter implements UpstreamAdapter {
             if (typeof firstCandidate.finishReason === 'string') {
               finishReason = mapFinishReason(firstCandidate.finishReason, sawToolCall);
             }
+          } else if (hasPromptBlockReason(parsed)) {
+            finishReason = 'content_filter';
           }
 
           const usage = parseUsageMetadata(parsed.usageMetadata);

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { serializeOpenAIChatStream } from '../../src/adapters/inbound/openai-chat.js';
 import {
   ANTHROPIC_VERSION,
   AnthropicUpstreamAdapter,
@@ -622,5 +623,186 @@ describe('AnthropicUpstreamAdapter (golden fixtures)', () => {
     expect(caught).toBeInstanceOf(GatewayError);
     expect((caught as GatewayError).failureKind).toBe('client_abort');
     expect(classifyRetryability(caught, controller.signal).retryable).toBe(false);
+  });
+
+  it('strips empty text blocks in user/assistant messages, preserves alternating roles, and omits tool_choice without tools', () => {
+    // (a) multimodal user message with empty text + image_url must omit empty text block
+    const multimodalBody = buildAnthropicRequestBody(
+      {
+        requestId: 'ant-empty-user-text',
+        model: 'claude-sonnet-4-5',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '' },
+              { type: 'image_url', url: 'https://example.com/photo.png' },
+            ],
+          },
+        ],
+        toolChoice: 'none',
+        stream: false,
+      },
+      4096,
+    );
+    expect(multimodalBody.messages).toEqual([
+      {
+        role: 'user',
+        content: [{ type: 'image', source: { type: 'url', url: 'https://example.com/photo.png' } }],
+      },
+    ]);
+    expect(multimodalBody.tool_choice).toBeUndefined();
+
+    // (b) user -> assistant(content: "") -> user must drop empty assistant message and merge adjacent user messages
+    const alternatingBody = buildAnthropicRequestBody(
+      {
+        requestId: 'ant-empty-assistant',
+        model: 'claude-sonnet-4-5',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Hello' }] },
+          { role: 'assistant', content: [{ type: 'text', text: '' }] },
+          { role: 'user', content: [{ type: 'text', text: 'Follow-up' }] },
+        ],
+        toolChoice: 'auto',
+        stream: false,
+      },
+      4096,
+    );
+    expect(alternatingBody.messages).toEqual([
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Hello' },
+          { type: 'text', text: 'Follow-up' },
+        ],
+      },
+    ]);
+    expect(alternatingBody.tool_choice).toBeUndefined();
+  });
+
+  it('emits {} argumentsDelta before tool_call_end for zero-arg streaming tool calls', async () => {
+    const zeroArgSse = [
+      'event: message_start',
+      'data: {"type":"message_start","message":{"id":"msg_zero","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":1}}}',
+      '',
+      'event: content_block_start',
+      'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_zero_1","name":"get_status","input":{}}}',
+      '',
+      'event: content_block_delta',
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}',
+      '',
+      'event: content_block_stop',
+      'data: {"type":"content_block_stop","index":0}',
+      '',
+      'event: message_delta',
+      'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}',
+      '',
+      'event: message_stop',
+      'data: {"type":"message_stop"}',
+      '',
+    ].join('\n');
+
+    const stream = await adapter.invokeStream(
+      {
+        requestId: 'ant-zero-arg',
+        model: 'claude-sonnet-4-5',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Check status' }] }],
+        stream: true,
+      },
+      {
+        providerId: 'anthropic',
+        providerConfig: ANTHROPIC_PROVIDER,
+        credential: { label: 'primary', apiKey: 'sk-ant-test' },
+        serverConfig: DEFAULT_SERVER_CONFIG,
+        signal: new AbortController().signal,
+        fetchImpl: async () =>
+          new Response(zeroArgSse, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          }),
+      },
+    );
+
+    const events: CanonicalStreamEvent[] = [];
+    const sseChunks: string[] = [];
+    for await (const chunk of serializeOpenAIChatStream(
+      (async function* () {
+        for await (const event of stream) {
+          events.push(event);
+          yield event;
+        }
+      })(),
+      {
+        requestId: 'ant-zero-arg',
+        model: 'smart',
+        includeUsage: false,
+        created: 100,
+      },
+    )) {
+      sseChunks.push(chunk);
+    }
+
+    const deltaIdx = events.findIndex(
+      (e) => e.type === 'tool_call_delta' && e.index === 0 && e.argumentsDelta === '{}',
+    );
+    const endIdx = events.findIndex((e) => e.type === 'tool_call_end' && e.index === 0);
+    expect(deltaIdx).toBeGreaterThan(-1);
+    expect(endIdx).toBeGreaterThan(deltaIdx);
+
+    const assembledArgs = sseChunks
+      .filter((chunk) => chunk.startsWith('data: {'))
+      .flatMap((chunk) => {
+        const parsed = JSON.parse(chunk.slice('data: '.length)) as {
+          choices?: Array<{
+            delta?: { tool_calls?: Array<{ function?: { arguments?: string } }> };
+          }>;
+        };
+        return (
+          parsed.choices?.[0]?.delta?.tool_calls?.map((tc) => tc.function?.arguments ?? '') ?? []
+        );
+      })
+      .join('');
+    expect(JSON.parse(assembledArgs)).toEqual({});
+  });
+
+  it('maps unknown 4xx JSON error bodies (e.g. 409) to non-retryable 400 client_error', async () => {
+    let caught: unknown;
+    try {
+      await adapter.invoke(
+        {
+          requestId: 'ant-err-409',
+          model: 'claude-sonnet-4-5',
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          stream: false,
+        },
+        {
+          providerId: 'anthropic',
+          providerConfig: ANTHROPIC_PROVIDER,
+          credential: { label: 'primary', apiKey: 'sk-ant-test' },
+          serverConfig: DEFAULT_SERVER_CONFIG,
+          signal: new AbortController().signal,
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                type: 'error',
+                error: { type: 'conflict_error', message: 'Request conflict' },
+              }),
+              { status: 409 },
+            ),
+        },
+      );
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(GatewayError);
+    expect(caught).toMatchObject({
+      status: 400,
+      type: 'invalid_request_error',
+      code: 'conflict_error',
+      failureKind: 'client_error',
+      upstreamStatus: 409,
+    });
+    expect(classifyRetryability(caught).retryable).toBe(false);
   });
 });

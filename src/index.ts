@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
@@ -147,6 +148,19 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
   let shutdownPromise: Promise<number> | null = null;
   let shuttingDown = false;
 
+  server.on('request', (_req, res) => {
+    res.once('close', () => {
+      if (shuttingDown) {
+        closableServer.closeIdleConnections?.();
+        queueMicrotask(() => {
+          if (shuttingDown) {
+            closableServer.closeIdleConnections?.();
+          }
+        });
+      }
+    });
+  });
+
   const shutdown = (signal: ShutdownSignal = 'manual'): Promise<number> => {
     if (shutdownPromise) {
       return shutdownPromise;
@@ -202,6 +216,7 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
       return;
     }
     shuttingDown = true;
+    shutdownPromise = Promise.resolve(1);
     removeSignalHandlers();
     logger.error('server_error', { error });
     closeResources();
@@ -225,13 +240,22 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
   };
 }
 
+function normalizeModulePath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function isMainModule(): boolean {
   const entry = process.argv[1];
   if (!entry) {
     return false;
   }
-  const resolvedEntry = path.resolve(entry);
-  const currentFile = fileURLToPath(import.meta.url);
+  const resolvedEntry = normalizeModulePath(entry);
+  const currentFile = normalizeModulePath(fileURLToPath(import.meta.url));
   if (process.platform === 'win32') {
     return resolvedEntry.toLowerCase() === currentFile.toLowerCase();
   }

@@ -87,7 +87,7 @@ const SK_ANT_REGEX = /\bsk-ant-[A-Za-z0-9_-]{8,}/g;
 const SK_REGEX = /\bsk-[A-Za-z0-9_-]{16,}/g;
 const AIZA_REGEX = /\bAIza[0-9A-Za-z_-]{20,}/g;
 const INLINE_HEADER_KV_REGEX =
-  /\b(proxy-authorization|authorization|x-api-key|x-goog-api-key|x-admin-key|api-key|set-cookie|cookie|admin[-_]?key|virtual[-_]?key|master[-_]?key)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
+  /\b(proxy-authorization|authorization|x-api-key|x-goog-api-key|x-admin-key|api[-_]?key|set-cookie|cookie|admin[-_]?key|virtual[-_]?key|master[-_]?key)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
 const QUERY_SECRET_REGEX = /([?&](?:key|api_key|apikey|token)=)([^&#\s]+)/gi;
 
 function normalizeFieldName(name: string): string {

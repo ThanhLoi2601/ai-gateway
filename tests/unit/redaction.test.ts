@@ -150,9 +150,9 @@ describe('redaction helpers', () => {
     expect(redacted.masterKey).toBe(REDACTED_VALUE);
 
     const inline = redactString(
-      'proxy-authorization: secret1 api-key=secret2 cookie=secret3 set-cookie: secret4 x-admin-key=secret5 adminKey=secret6 virtualKey: secret7 master_key=secret8',
+      'proxy-authorization: secret1 api-key=secret2 cookie=secret3 set-cookie: secret4 x-admin-key=secret5 adminKey=secret6 virtualKey: secret7 master_key=secret8 api_key=secret9 apikey: secret10',
     );
-    for (let i = 1; i <= 8; i += 1) {
+    for (let i = 1; i <= 10; i += 1) {
       expect(inline).not.toContain(`secret${i}`);
     }
   });

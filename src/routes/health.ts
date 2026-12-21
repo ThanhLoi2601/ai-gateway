@@ -4,7 +4,8 @@ import { checkDatabaseHealth } from '../db/client.js';
 
 export interface HealthRoutesOptions {
   sqlite: Database.Database;
-  providersLoaded: number;
+  providersLoaded?: number;
+  getProvidersLoaded?: () => number;
   startedAtMs: number;
 }
 
@@ -14,13 +15,16 @@ export function createHealthRoutes(options: HealthRoutesOptions): Hono {
   health.get('/', (c) => {
     const dbOk = checkDatabaseHealth(options.sqlite);
     const uptimeSec = Math.max(0, Math.floor((Date.now() - options.startedAtMs) / 1000));
+    const providersLoaded = options.getProvidersLoaded
+      ? options.getProvidersLoaded()
+      : (options.providersLoaded ?? 0);
 
     return c.json(
       {
         status: dbOk ? 'ok' : 'degraded',
         uptimeSec,
         db: dbOk ? 'ok' : 'error',
-        providersLoaded: options.providersLoaded,
+        providersLoaded,
       },
       dbOk ? 200 : 503,
     );

@@ -119,3 +119,10 @@ export function decryptSecret(payload: string, masterKey: string | Buffer): stri
     });
   }
 }
+
+export function formatKeyHint(secret: string): string {
+  if (secret.length < 14) {
+    return '****';
+  }
+  return `${secret.slice(0, 6)}...${secret.slice(-4)}`;
+}

@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator';
 import { loadDotEnvIfExists } from '../config/loader.js';
 import { type AppDatabase, createDatabase } from './client.js';
+import { ensureSystemVirtualKeys } from './virtual-keys.js';
 
 export function resolveMigrationsFolder(customFolder?: string): string {
   if (customFolder) {
@@ -15,6 +16,7 @@ export function runMigrations(db: AppDatabase, migrationsFolder?: string): void 
   migrate(db, {
     migrationsFolder: resolveMigrationsFolder(migrationsFolder),
   });
+  ensureSystemVirtualKeys(db);
 }
 
 function isMainModule(): boolean {

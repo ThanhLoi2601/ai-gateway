@@ -7,6 +7,7 @@ import {
   type AppConfig,
   type EnvConfig,
   type GatewayConfig,
+  createDefaultGatewayConfig,
   envSchema,
   gatewayConfigSchema,
 } from './schema.js';
@@ -87,6 +88,10 @@ export function parseGatewayConfigYaml(
   yamlContent: string,
   env: NodeJS.ProcessEnv = process.env,
 ): GatewayConfig {
+  if (yamlContent.trim().length === 0) {
+    return createDefaultGatewayConfig();
+  }
+
   let parsed: unknown;
   try {
     parsed = parse(yamlContent);
@@ -95,6 +100,10 @@ export function parseGatewayConfigYaml(
     throw new ConfigError(`Failed to parse gateway YAML configuration: ${message}`, {
       cause: error,
     });
+  }
+
+  if (parsed === null || parsed === undefined) {
+    return createDefaultGatewayConfig();
   }
 
   if (!isPlainObject(parsed)) {
@@ -114,10 +123,17 @@ export function loadGatewayConfig(
   configPath: string,
   env: NodeJS.ProcessEnv = process.env,
 ): GatewayConfig {
+  if (!existsSync(configPath)) {
+    return createDefaultGatewayConfig();
+  }
+
   let yamlContent: string;
   try {
     yamlContent = readFileSync(configPath, 'utf8');
   } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return createDefaultGatewayConfig();
+    }
     const message = error instanceof Error ? error.message : 'Unknown file read error';
     throw new ConfigError(`Failed to read gateway config at "${configPath}": ${message}`, {
       cause: error,

@@ -1,6 +1,7 @@
-import { type SQL, and, eq, gte, lte, sql } from 'drizzle-orm';
+import { type SQL, and, desc, eq, gte, lt, lte, or, sql } from 'drizzle-orm';
 import type { AppDatabase } from './client.js';
 import { usageLogs, virtualKeys } from './schema.js';
+import type { UsageSource } from './usage-queue.js';
 
 export interface UsageQueryFilters {
   fromMs?: number;
@@ -51,6 +52,51 @@ export interface UsageSummaryReport {
   totals: UsageTotalsSummary;
   byModel: UsageByModelSummary[];
   byVirtualKey: UsageByVirtualKeySummary[];
+}
+
+export type UsageStatusFilter = 'ok' | 'error';
+
+export interface UsageLogsQueryFilters {
+  page?: number;
+  pageSize?: number;
+  fromMs?: number;
+  toMs?: number;
+  virtualKeyId?: string;
+  provider?: string;
+  model?: string;
+  status?: UsageStatusFilter;
+  source?: UsageSource;
+}
+
+export interface UsageLogListItem {
+  id: string;
+  requestId: string;
+  virtualKeyId: string;
+  virtualKeyName: string | null;
+  requestedModel: string;
+  resolvedProvider: string;
+  resolvedModel: string;
+  credentialLabel: string | null;
+  isStream: boolean;
+  statusCode: number;
+  errorCode: string | null;
+  fallbackCount: number;
+  latencyMs: number;
+  ttftMs: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  costUsd: number;
+  source: UsageSource;
+  createdAt: number;
+}
+
+export interface UsageLogsPage {
+  items: UsageLogListItem[];
+  total: number;
+  page: number;
+  pageSize: number;
 }
 
 function roundUsd(value: number): number {
@@ -186,5 +232,122 @@ export function queryUsageSummary(
     totals,
     byModel,
     byVirtualKey,
+  };
+}
+
+export function queryUsageLogs(
+  db: AppDatabase,
+  filters: UsageLogsQueryFilters = {},
+): UsageLogsPage {
+  const page = Math.max(1, Math.floor(filters.page ?? 1));
+  const rawPageSize = Math.floor(filters.pageSize ?? 50);
+  const pageSize = Math.min(100, Math.max(1, rawPageSize));
+  const offset = (page - 1) * pageSize;
+
+  const conditions: SQL[] = [];
+
+  if (filters.fromMs !== undefined) {
+    conditions.push(gte(usageLogs.createdAt, filters.fromMs));
+  }
+  if (filters.toMs !== undefined) {
+    conditions.push(lte(usageLogs.createdAt, filters.toMs));
+  }
+  if (filters.virtualKeyId) {
+    conditions.push(eq(usageLogs.virtualKeyId, filters.virtualKeyId));
+  }
+  if (filters.provider) {
+    conditions.push(eq(usageLogs.resolvedProvider, filters.provider));
+  }
+  if (filters.model) {
+    const modelCond = or(
+      eq(usageLogs.resolvedModel, filters.model),
+      eq(usageLogs.requestedModel, filters.model),
+    );
+    if (modelCond) {
+      conditions.push(modelCond);
+    }
+  }
+  if (filters.status === 'ok') {
+    conditions.push(gte(usageLogs.statusCode, 200));
+    conditions.push(lt(usageLogs.statusCode, 400));
+  } else if (filters.status === 'error') {
+    const errCond = or(lt(usageLogs.statusCode, 200), gte(usageLogs.statusCode, 400));
+    if (errCond) {
+      conditions.push(errCond);
+    }
+  }
+  if (filters.source) {
+    conditions.push(eq(usageLogs.source, filters.source));
+  }
+
+  const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
+
+  const countRow = db
+    .select({
+      total: sql<number>`COALESCE(COUNT(*), 0)`,
+    })
+    .from(usageLogs)
+    .where(whereClause)
+    .get();
+
+  const rows = db
+    .select({
+      id: usageLogs.id,
+      requestId: usageLogs.requestId,
+      virtualKeyId: usageLogs.virtualKeyId,
+      virtualKeyName: virtualKeys.name,
+      requestedModel: usageLogs.requestedModel,
+      resolvedProvider: usageLogs.resolvedProvider,
+      resolvedModel: usageLogs.resolvedModel,
+      credentialLabel: usageLogs.credentialLabel,
+      isStream: usageLogs.isStream,
+      statusCode: usageLogs.statusCode,
+      errorCode: usageLogs.errorCode,
+      fallbackCount: usageLogs.fallbackCount,
+      latencyMs: usageLogs.latencyMs,
+      ttftMs: usageLogs.ttftMs,
+      inputTokens: usageLogs.inputTokens,
+      outputTokens: usageLogs.outputTokens,
+      cacheReadTokens: usageLogs.cacheReadTokens,
+      cacheWriteTokens: usageLogs.cacheWriteTokens,
+      costUsd: usageLogs.costUsd,
+      source: usageLogs.source,
+      createdAt: usageLogs.createdAt,
+    })
+    .from(usageLogs)
+    .leftJoin(virtualKeys, eq(usageLogs.virtualKeyId, virtualKeys.id))
+    .where(whereClause)
+    .orderBy(desc(usageLogs.createdAt), desc(usageLogs.id))
+    .limit(pageSize)
+    .offset(offset)
+    .all();
+
+  return {
+    items: rows.map((row) => ({
+      id: row.id,
+      requestId: row.requestId,
+      virtualKeyId: row.virtualKeyId,
+      virtualKeyName: row.virtualKeyName ?? null,
+      requestedModel: row.requestedModel,
+      resolvedProvider: row.resolvedProvider,
+      resolvedModel: row.resolvedModel,
+      credentialLabel: row.credentialLabel,
+      isStream: row.isStream === 1,
+      statusCode: row.statusCode,
+      errorCode: row.errorCode,
+      fallbackCount: row.fallbackCount,
+      latencyMs: row.latencyMs,
+      ttftMs: row.ttftMs,
+      inputTokens: row.inputTokens,
+      outputTokens: row.outputTokens,
+      cacheReadTokens: row.cacheReadTokens,
+      cacheWriteTokens: row.cacheWriteTokens,
+      costUsd: roundUsd(row.costUsd),
+      source: row.source === 'playground' ? 'playground' : 'api',
+      createdAt: row.createdAt,
+    })),
+    total: Number(countRow?.total ?? 0),
+    page,
+    pageSize,
   };
 }

@@ -14,6 +14,28 @@ export const virtualKeys = sqliteTable('virtual_keys', {
   lastUsedAt: integer('last_used_at'),
 });
 
+export const providers = sqliteTable('providers', {
+  id: text('id').primaryKey(),
+  displayName: text('display_name').notNull(),
+  type: text('type').notNull(),
+  baseUrl: text('base_url').notNull(),
+  defaultHeadersJson: text('default_headers_json'),
+  supportsStreamIncludeUsage: integer('supports_stream_include_usage').notNull().default(1),
+  presetId: text('preset_id'),
+  isActive: integer('is_active').notNull().default(1),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const modelAliases = sqliteTable('model_aliases', {
+  alias: text('alias').primaryKey(),
+  targetsJson: text('targets_json').notNull(),
+  description: text('description'),
+  isActive: integer('is_active').notNull().default(1),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
 export const providerCredentials = sqliteTable(
   'provider_credentials',
   {
@@ -21,6 +43,7 @@ export const providerCredentials = sqliteTable(
     providerId: text('provider_id').notNull(),
     label: text('label').notNull(),
     encryptedSecret: text('encrypted_secret').notNull(),
+    keyHint: text('key_hint').notNull().default(''),
     isActive: integer('is_active').notNull().default(1),
     createdAt: integer('created_at').notNull(),
     updatedAt: integer('updated_at').notNull(),
@@ -70,17 +93,24 @@ export const usageLogs = sqliteTable(
     cacheReadTokens: integer('cache_read_tokens').notNull().default(0),
     cacheWriteTokens: integer('cache_write_tokens').notNull().default(0),
     costUsd: real('cost_usd').notNull().default(0),
+    source: text('source').notNull().default('api'),
     createdAt: integer('created_at').notNull(),
   },
   (table) => [
     index('idx_usage_created_at').on(table.createdAt),
     index('idx_usage_vkey_created').on(table.virtualKeyId, table.createdAt),
     index('idx_usage_provider_model').on(table.resolvedProvider, table.resolvedModel),
+    index('idx_usage_source_created').on(table.source, table.createdAt),
   ],
 );
 
 export type VirtualKeyRow = typeof virtualKeys.$inferSelect;
 export type NewVirtualKeyRow = typeof virtualKeys.$inferInsert;
+export type ProviderRow = typeof providers.$inferSelect;
+export type NewProviderRow = typeof providers.$inferInsert;
+export type ModelAliasRow = typeof modelAliases.$inferSelect;
+export type NewModelAliasRow = typeof modelAliases.$inferInsert;
 export type ProviderCredentialRow = typeof providerCredentials.$inferSelect;
+export type NewProviderCredentialRow = typeof providerCredentials.$inferInsert;
 export type ModelPricingRow = typeof modelPricing.$inferSelect;
 export type UsageLogRow = typeof usageLogs.$inferSelect;

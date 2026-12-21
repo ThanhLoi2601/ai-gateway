@@ -1,6 +1,10 @@
 import type { MiddlewareHandler } from 'hono';
 import type { AppDatabase } from '../db/client.js';
-import { findVirtualKeyByHash, parseAllowedModels } from '../db/virtual-keys.js';
+import {
+  ADMIN_PLAYGROUND_VIRTUAL_KEY_ID,
+  findVirtualKeyByHash,
+  parseAllowedModels,
+} from '../db/virtual-keys.js';
 import { sendErrorResponse } from '../routes/http-errors.js';
 import { hashVirtualKey } from '../security/hash.js';
 import { extractBearerToken } from './bearer.js';
@@ -17,6 +21,7 @@ export interface AuthenticatedVirtualKey {
 export interface GatewayVariables {
   requestId: string;
   virtualKey?: AuthenticatedVirtualKey;
+  adminAuthMode?: 'cookie' | 'bearer';
 }
 
 export function isModelAllowed(
@@ -44,7 +49,7 @@ export function createVirtualKeyAuthMiddleware(
 
     const keyHash = hashVirtualKey(token);
     const record = findVirtualKeyByHash(db, keyHash);
-    if (!record) {
+    if (!record || record.id === ADMIN_PLAYGROUND_VIRTUAL_KEY_ID) {
       return sendErrorResponse(c, 401, {
         message: 'Invalid API key',
         type: 'authentication_error',

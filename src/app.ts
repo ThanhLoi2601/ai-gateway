@@ -8,9 +8,9 @@ import {
 import type { AppConfig } from './config/schema.js';
 import { GatewayError } from './core/errors.js';
 import { GatewayExecutor } from './core/executor.js';
-import { KeyPool } from './core/key-pool.js';
+import type { KeyPool } from './core/key-pool.js';
 import { PricingService } from './core/pricing.js';
-import { GatewayRouter } from './core/router.js';
+import { GatewayRuntime } from './core/runtime.js';
 import type { AppDatabase } from './db/client.js';
 import { UsageQueue } from './db/usage-queue.js';
 import type { GatewayVariables } from './middleware/virtual-key-auth.js';
@@ -18,6 +18,7 @@ import { createAdminRoutes } from './routes/admin.js';
 import { createHealthRoutes } from './routes/health.js';
 import { sendErrorResponse } from './routes/http-errors.js';
 import { createV1Routes } from './routes/v1.js';
+import type { LoginRateLimiter } from './security/admin-session.js';
 import { type Logger, createLogger } from './security/redaction.js';
 
 const REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{1,128}$/;
@@ -28,24 +29,30 @@ export interface CreateAppOptions {
   config: AppConfig;
   startedAtMs?: number;
   logger?: Logger;
+  runtime?: GatewayRuntime;
   keyPool?: KeyPool;
   pricing?: PricingService;
   usageQueue?: UsageQueue;
   registry?: UpstreamAdapterRegistry;
   fetchImpl?: typeof fetch;
+  rateLimiter?: LoginRateLimiter;
+  credentialTestTimeoutMs?: number;
+  now?: () => number;
 }
 
 export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayVariables }> {
   const app = new Hono<{ Variables: GatewayVariables }>();
   const startedAtMs = options.startedAtMs ?? Date.now();
   const logger = options.logger ?? createLogger(options.config.env.LOG_LEVEL);
-  const providersLoaded = Object.keys(options.config.gateway.providers).length;
-  const keyPool =
-    options.keyPool ??
-    new KeyPool({
-      providers: options.config.gateway.providers,
-      resilience: options.config.gateway.resilience,
+  const runtime =
+    options.runtime ??
+    new GatewayRuntime({
+      db: options.db,
+      yamlBaseline: options.config.gateway,
+      encryptionMasterKey: options.config.env.ENCRYPTION_MASTER_KEY,
       logger,
+      now: options.now,
+      initialKeyPool: options.keyPool,
     });
   const pricing = options.pricing ?? new PricingService({ db: options.db });
   const usageQueue =
@@ -56,16 +63,14 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       logger,
     });
   const registry = options.registry ?? createDefaultUpstreamRegistry();
-  const router = new GatewayRouter(options.config.gateway);
   const executor = new GatewayExecutor({
-    config: options.config.gateway,
-    router,
-    keyPool,
+    runtime,
     registry,
     pricing,
     usageQueue,
     logger,
     fetchImpl: options.fetchImpl,
+    now: options.now,
   });
 
   app.use('*', async (c, next) => {
@@ -94,7 +99,7 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
     '/healthz',
     createHealthRoutes({
       sqlite: options.sqlite,
-      providersLoaded,
+      getProvidersLoaded: () => runtime.getSnapshot().providers.size,
       startedAtMs,
     }),
   );
@@ -103,7 +108,7 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
     '/v1',
     createV1Routes({
       db: options.db,
-      router,
+      runtime,
       executor,
     }),
   );
@@ -113,7 +118,13 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
     createAdminRoutes({
       db: options.db,
       adminMasterKey: options.config.env.ADMIN_MASTER_KEY,
-      keyPool,
+      cookieSecure: options.config.env.COOKIE_SECURE ?? false,
+      rateLimiter: options.rateLimiter,
+      now: options.now,
+      runtime,
+      executor,
+      fetchImpl: options.fetchImpl,
+      credentialTestTimeoutMs: options.credentialTestTimeoutMs,
     }),
   );
 

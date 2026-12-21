@@ -1,8 +1,44 @@
 import { randomUUID } from 'node:crypto';
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, ne } from 'drizzle-orm';
 import { generateVirtualKey } from '../security/hash.js';
 import type { AppDatabase } from './client.js';
 import { type VirtualKeyRow, virtualKeys } from './schema.js';
+
+export const ADMIN_PLAYGROUND_VIRTUAL_KEY_ID = '__admin_playground__';
+export const ADMIN_PLAYGROUND_KEY_NAME = 'Admin Playground';
+export const ADMIN_PLAYGROUND_KEY_PREFIX = 'internal';
+export const ADMIN_PLAYGROUND_KEY_HASH = 'system_non_authable_playground';
+
+export function ensureSystemVirtualKeys(db: AppDatabase): void {
+  db.insert(virtualKeys)
+    .values({
+      id: ADMIN_PLAYGROUND_VIRTUAL_KEY_ID,
+      name: ADMIN_PLAYGROUND_KEY_NAME,
+      keyPrefix: ADMIN_PLAYGROUND_KEY_PREFIX,
+      keyHash: ADMIN_PLAYGROUND_KEY_HASH,
+      allowedModelsJson: null,
+      rateLimitRpm: null,
+      monthlyBudgetUsd: null,
+      isActive: 0,
+      createdAt: Date.now(),
+      revokedAt: null,
+      lastUsedAt: null,
+    })
+    .onConflictDoUpdate({
+      target: virtualKeys.id,
+      set: {
+        name: ADMIN_PLAYGROUND_KEY_NAME,
+        keyPrefix: ADMIN_PLAYGROUND_KEY_PREFIX,
+        keyHash: ADMIN_PLAYGROUND_KEY_HASH,
+        allowedModelsJson: null,
+        rateLimitRpm: null,
+        monthlyBudgetUsd: null,
+        isActive: 0,
+        revokedAt: null,
+      },
+    })
+    .run();
+}
 
 export interface CreateVirtualKeyInput {
   name: string;
@@ -108,6 +144,7 @@ export function listVirtualKeys(db: AppDatabase): VirtualKeySummary[] {
       lastUsedAt: virtualKeys.lastUsedAt,
     })
     .from(virtualKeys)
+    .where(ne(virtualKeys.id, ADMIN_PLAYGROUND_VIRTUAL_KEY_ID))
     .orderBy(desc(virtualKeys.createdAt))
     .all();
 
@@ -126,6 +163,10 @@ export function listVirtualKeys(db: AppDatabase): VirtualKeySummary[] {
 }
 
 export function revokeVirtualKey(db: AppDatabase, id: string): RevokeVirtualKeyResult {
+  if (id === ADMIN_PLAYGROUND_VIRTUAL_KEY_ID) {
+    return { status: 'not_found' };
+  }
+
   const existing = db
     .select({
       id: virtualKeys.id,

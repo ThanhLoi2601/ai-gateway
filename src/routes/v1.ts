@@ -7,6 +7,7 @@ import {
 import { GatewayError } from '../core/errors.js';
 import type { GatewayExecutor } from '../core/executor.js';
 import type { GatewayRouter } from '../core/router.js';
+import type { GatewayRuntime } from '../core/runtime.js';
 import type { AppDatabase } from '../db/client.js';
 import {
   type GatewayVariables,
@@ -16,7 +17,8 @@ import { sendErrorResponse } from './http-errors.js';
 
 export interface V1RoutesOptions {
   db: AppDatabase;
-  router: GatewayRouter;
+  runtime?: GatewayRuntime;
+  router?: GatewayRouter;
   executor: GatewayExecutor;
 }
 
@@ -27,7 +29,8 @@ export function createV1Routes(options: V1RoutesOptions): Hono<{ Variables: Gate
 
   v1.get('/models', (c) => {
     const virtualKey = c.get('virtualKey');
-    const data = options.router.listAvailableModels(virtualKey);
+    const router = options.runtime ? options.runtime.getSnapshot().router : options.router;
+    const data = router ? router.listAvailableModels(virtualKey) : [];
     return c.json({ object: 'list', data }, 200);
   });
 

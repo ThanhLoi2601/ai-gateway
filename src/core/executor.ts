@@ -1,6 +1,6 @@
 import type { UpstreamAdapterRegistry } from '../adapters/upstream/registry.js';
 import type { GatewayConfig, ProviderType } from '../config/schema.js';
-import type { UsageQueue } from '../db/usage-queue.js';
+import type { UsageQueue, UsageSource } from '../db/usage-queue.js';
 import type { AuthenticatedVirtualKey } from '../middleware/virtual-key-auth.js';
 import type { Logger } from '../security/redaction.js';
 import type {
@@ -13,11 +13,13 @@ import { GatewayError, classifyRetryability, isClientAbortError } from './errors
 import type { KeyPool } from './key-pool.js';
 import type { PricingService } from './pricing.js';
 import type { GatewayRouter } from './router.js';
+import type { GatewayRuntime } from './runtime.js';
 
 export interface ExecuteParams {
   canonicalRequest: CanonicalRequest;
   requestedModel: string;
   virtualKey?: AuthenticatedVirtualKey;
+  usageSource?: UsageSource;
   signal: AbortSignal;
 }
 
@@ -28,6 +30,14 @@ export interface NonStreamExecutionResult {
   credentialLabel: string;
   fallbackCount: number;
   latencyMs: number;
+  costUsd: number;
+}
+
+export interface StreamExecutionMetrics {
+  ttftMs: number | null;
+  latencyMs: number;
+  usage?: CanonicalUsage;
+  costUsd: number;
 }
 
 export interface StreamExecutionResult {
@@ -36,18 +46,26 @@ export interface StreamExecutionResult {
   resolvedModel: string;
   credentialLabel: string;
   fallbackCount: number;
+  getMetrics: () => StreamExecutionMetrics;
 }
 
 export interface GatewayExecutorOptions {
-  config: GatewayConfig;
-  router: GatewayRouter;
-  keyPool: KeyPool;
+  runtime?: GatewayRuntime;
+  config?: GatewayConfig;
+  router?: GatewayRouter;
+  keyPool?: KeyPool;
   registry: UpstreamAdapterRegistry;
   pricing: PricingService;
   usageQueue: UsageQueue;
   logger: Logger;
   fetchImpl?: typeof fetch;
   now?: () => number;
+}
+
+interface ExecutionSnapshot {
+  config: GatewayConfig;
+  router: GatewayRouter;
+  keyPool: KeyPool;
 }
 
 function createClientAbortError(providerId?: string, model?: string): GatewayError {
@@ -88,9 +106,8 @@ function isFirstTokenEvent(event: CanonicalStreamEvent): boolean {
 }
 
 export class GatewayExecutor {
-  private readonly config: GatewayConfig;
-  private readonly router: GatewayRouter;
-  private readonly keyPool: KeyPool;
+  private readonly runtime?: GatewayRuntime;
+  private readonly staticSnapshot?: ExecutionSnapshot;
   private readonly registry: UpstreamAdapterRegistry;
   private readonly pricing: PricingService;
   private readonly usageQueue: UsageQueue;
@@ -99,9 +116,19 @@ export class GatewayExecutor {
   private readonly now: () => number;
 
   constructor(options: GatewayExecutorOptions) {
-    this.config = options.config;
-    this.router = options.router;
-    this.keyPool = options.keyPool;
+    this.runtime = options.runtime;
+    if (!options.runtime) {
+      if (!options.config || !options.router || !options.keyPool) {
+        throw new Error(
+          'GatewayExecutor requires either runtime or explicit { config, router, keyPool }',
+        );
+      }
+      this.staticSnapshot = {
+        config: options.config,
+        router: options.router,
+        keyPool: options.keyPool,
+      };
+    }
     this.registry = options.registry;
     this.pricing = options.pricing;
     this.usageQueue = options.usageQueue;
@@ -110,9 +137,25 @@ export class GatewayExecutor {
     this.now = options.now ?? (() => Date.now());
   }
 
+  private captureSnapshot(): ExecutionSnapshot {
+    if (this.runtime) {
+      const snap = this.runtime.getSnapshot();
+      return {
+        config: snap.gatewayConfig,
+        router: snap.router,
+        keyPool: snap.keyPool,
+      };
+    }
+    if (!this.staticSnapshot) {
+      throw new Error('GatewayExecutor has no configured runtime snapshot');
+    }
+    return this.staticSnapshot;
+  }
+
   async executeNonStream(params: ExecuteParams): Promise<NonStreamExecutionResult> {
     const startedAtMs = this.now();
-    const route = this.resolveRouteOrRecord(params, false, startedAtMs);
+    const snapshot = this.captureSnapshot();
+    const route = this.resolveRouteOrRecord(snapshot.router, params, false, startedAtMs);
 
     let lastError: GatewayError | undefined;
     let lastProviderId = route.targets[0]?.providerId ?? 'gateway';
@@ -124,7 +167,7 @@ export class GatewayExecutor {
       if (!target) {
         continue;
       }
-      const providerConfig = this.config.providers[target.providerId];
+      const providerConfig = snapshot.config.providers[target.providerId];
       if (!providerConfig) {
         continue;
       }
@@ -159,7 +202,7 @@ export class GatewayExecutor {
           throw createClientAbortError(target.providerId, target.model);
         }
 
-        const credential = this.keyPool.acquireKey(target.providerId, triedLabels);
+        const credential = snapshot.keyPool.acquireKey(target.providerId, triedLabels);
         if (!credential) {
           if (triedLabels.size === 0) {
             lastProviderId = target.providerId;
@@ -196,13 +239,13 @@ export class GatewayExecutor {
             providerId: target.providerId,
             providerConfig,
             credential,
-            serverConfig: this.config.server,
+            serverConfig: snapshot.config.server,
             signal: params.signal,
             fetchImpl: this.fetchImpl,
           });
 
           const latencyMs = this.now() - startedAtMs;
-          this.keyPool.recordSuccess(target.providerId, credential.label);
+          snapshot.keyPool.recordSuccess(target.providerId, credential.label);
 
           const costUsd = this.pricing.calculateCost(
             target.providerType,
@@ -230,6 +273,7 @@ export class GatewayExecutor {
             credentialLabel: credential.label,
             fallbackCount: targetIndex,
             latencyMs,
+            costUsd,
           };
         } catch (error) {
           const decision = classifyRetryability(error, params.signal);
@@ -252,6 +296,7 @@ export class GatewayExecutor {
           const gatewayError = normalizeUnexpectedError(error, target.providerId, target.model);
           lastError = gatewayError;
           this.updateKeyPoolOnError(
+            snapshot.keyPool,
             target.providerId,
             credential.label,
             gatewayError,
@@ -312,7 +357,8 @@ export class GatewayExecutor {
 
   async executeStream(params: ExecuteParams): Promise<StreamExecutionResult> {
     const startedAtMs = this.now();
-    const route = this.resolveRouteOrRecord(params, true, startedAtMs);
+    const snapshot = this.captureSnapshot();
+    const route = this.resolveRouteOrRecord(snapshot.router, params, true, startedAtMs);
 
     let lastError: GatewayError | undefined;
     let lastProviderId = route.targets[0]?.providerId ?? 'gateway';
@@ -324,7 +370,7 @@ export class GatewayExecutor {
       if (!target) {
         continue;
       }
-      const providerConfig = this.config.providers[target.providerId];
+      const providerConfig = snapshot.config.providers[target.providerId];
       if (!providerConfig) {
         continue;
       }
@@ -359,7 +405,7 @@ export class GatewayExecutor {
           throw createClientAbortError(target.providerId, target.model);
         }
 
-        const credential = this.keyPool.acquireKey(target.providerId, triedLabels);
+        const credential = snapshot.keyPool.acquireKey(target.providerId, triedLabels);
         if (!credential) {
           if (triedLabels.size === 0) {
             lastProviderId = target.providerId;
@@ -399,7 +445,7 @@ export class GatewayExecutor {
             providerId: target.providerId,
             providerConfig,
             credential,
-            serverConfig: this.config.server,
+            serverConfig: snapshot.config.server,
             signal: params.signal,
             fetchImpl: this.fetchImpl,
           });
@@ -463,6 +509,7 @@ export class GatewayExecutor {
           const gatewayError = normalizeUnexpectedError(error, target.providerId, target.model);
           lastError = gatewayError;
           this.updateKeyPoolOnError(
+            snapshot.keyPool,
             target.providerId,
             credential.label,
             gatewayError,
@@ -513,7 +560,8 @@ export class GatewayExecutor {
         const committedLabel = credential.label;
         const committedFallbackCount = targetIndex;
 
-        const wrappedStream = this.wrapCommittedStream({
+        const wrapped = this.wrapCommittedStream({
+          keyPool: snapshot.keyPool,
           iterator: committedIterator,
           firstEvent,
           firstEventAtMs,
@@ -527,11 +575,12 @@ export class GatewayExecutor {
         });
 
         return {
-          stream: wrappedStream,
+          stream: wrapped.stream,
           providerId: committedProviderId,
           resolvedModel: committedModel,
           credentialLabel: committedLabel,
           fallbackCount: committedFallbackCount,
+          getMetrics: wrapped.getMetrics,
         };
       }
     }
@@ -553,6 +602,7 @@ export class GatewayExecutor {
   }
 
   private wrapCommittedStream(args: {
+    keyPool: KeyPool;
     iterator: AsyncIterator<CanonicalStreamEvent>;
     firstEvent: CanonicalStreamEvent;
     firstEventAtMs: number;
@@ -563,7 +613,10 @@ export class GatewayExecutor {
     credentialLabel: string;
     fallbackCount: number;
     params: ExecuteParams;
-  }): AsyncIterable<CanonicalStreamEvent> {
+  }): {
+    stream: AsyncIterable<CanonicalStreamEvent>;
+    getMetrics: () => StreamExecutionMetrics;
+  } {
     let firstEventConsumed = false;
     let firstTokenAtMs: number | undefined;
     let latestUsage: CanonicalUsage | undefined;
@@ -573,6 +626,23 @@ export class GatewayExecutor {
     let terminalErrorDelivered = false;
     let finalized = false;
     let finalizePromise: Promise<void> | null = null;
+    let finalizedLatencyMs: number | null = null;
+
+    const getMetrics = (): StreamExecutionMetrics => {
+      const latencyMs = finalizedLatencyMs ?? this.now() - args.startedAtMs;
+      const ttftMs = firstEventConsumed
+        ? (firstTokenAtMs ?? args.firstEventAtMs) - args.startedAtMs
+        : null;
+      const costUsd = latestUsage
+        ? this.pricing.calculateCost(args.providerType, args.resolvedModel, latestUsage)
+        : 0;
+      return {
+        ttftMs,
+        latencyMs,
+        usage: latestUsage,
+        costUsd,
+      };
+    };
 
     const observeEvent = (event: CanonicalStreamEvent, timestampMs: number): void => {
       if (firstTokenAtMs === undefined && isFirstTokenEvent(event)) {
@@ -610,7 +680,7 @@ export class GatewayExecutor {
         }
 
         if (completedCleanly && !args.params.signal.aborted && errorCode === null) {
-          this.keyPool.recordSuccess(args.providerId, args.credentialLabel);
+          args.keyPool.recordSuccess(args.providerId, args.credentialLabel);
         }
 
         if ((!completedCleanly || args.params.signal.aborted) && errorCode === null) {
@@ -619,6 +689,7 @@ export class GatewayExecutor {
         }
 
         const latencyMs = this.now() - args.startedAtMs;
+        finalizedLatencyMs = latencyMs;
         const ttftMs = firstEventConsumed
           ? (firstTokenAtMs ?? args.firstEventAtMs) - args.startedAtMs
           : null;
@@ -650,7 +721,7 @@ export class GatewayExecutor {
       onAbort();
     }
 
-    return {
+    const stream: AsyncIterable<CanonicalStreamEvent> = {
       [Symbol.asyncIterator]: (): AsyncIterator<CanonicalStreamEvent> => ({
         next: async (): Promise<IteratorResult<CanonicalStreamEvent>> => {
           if (args.params.signal.aborted) {
@@ -702,6 +773,7 @@ export class GatewayExecutor {
             errorCode = gatewayError.code;
             const decision = classifyRetryability(gatewayError, args.params.signal);
             this.updateKeyPoolOnError(
+              args.keyPool,
               args.providerId,
               args.credentialLabel,
               gatewayError,
@@ -738,11 +810,18 @@ export class GatewayExecutor {
         },
       }),
     };
+
+    return { stream, getMetrics };
   }
 
-  private resolveRouteOrRecord(params: ExecuteParams, isStream: boolean, startedAtMs: number) {
+  private resolveRouteOrRecord(
+    router: GatewayRouter,
+    params: ExecuteParams,
+    isStream: boolean,
+    startedAtMs: number,
+  ) {
     try {
-      return this.router.resolveRoute(params.requestedModel, params.virtualKey);
+      return router.resolveRoute(params.requestedModel, params.virtualKey);
     } catch (error) {
       const gatewayError =
         error instanceof GatewayError
@@ -795,17 +874,18 @@ export class GatewayExecutor {
   }
 
   private updateKeyPoolOnError(
+    keyPool: KeyPool,
     providerId: string,
     credentialLabel: string,
     error: GatewayError,
     failureKind: string,
   ): void {
     if (failureKind === 'rate_limit') {
-      this.keyPool.recordRateLimit(providerId, credentialLabel, error.retryAfterMs);
+      keyPool.recordRateLimit(providerId, credentialLabel, error.retryAfterMs);
     } else if (failureKind === 'auth_error') {
-      this.keyPool.recordAuthError(providerId, credentialLabel, error.upstreamStatus);
+      keyPool.recordAuthError(providerId, credentialLabel, error.upstreamStatus);
     } else if (failureKind === 'server_error' || failureKind === 'timeout') {
-      this.keyPool.recordServerError(providerId, credentialLabel);
+      keyPool.recordServerError(providerId, credentialLabel, error.upstreamStatus);
     }
   }
 
@@ -881,6 +961,7 @@ export class GatewayExecutor {
       cacheReadTokens: input.usage?.cacheReadTokens ?? 0,
       cacheWriteTokens: input.usage?.cacheWriteTokens ?? 0,
       costUsd: input.costUsd ?? 0,
+      source: input.params.usageSource ?? 'api',
     });
   }
 }

@@ -6,6 +6,7 @@ import { createApp } from './app.js';
 import { loadAppConfig, loadDotEnvIfExists } from './config/loader.js';
 import type { AppConfig } from './config/schema.js';
 import { seedDefaultPricing } from './core/pricing.js';
+import { GatewayRuntime } from './core/runtime.js';
 import { type DatabaseConnection, createDatabase } from './db/client.js';
 import { runMigrations } from './db/migrate.js';
 import { UsageQueue, type UsageQueueOptions } from './db/usage-queue.js';
@@ -39,6 +40,7 @@ export interface StartServerOptions {
 export interface GatewayServerHandle {
   server: ReturnType<typeof serve>;
   app: ReturnType<typeof createApp>;
+  runtime: GatewayRuntime;
   dbConn: DatabaseConnection;
   usageQueue: UsageQueue;
   logger: Logger;
@@ -54,6 +56,7 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
 
   let server: ReturnType<typeof serve>;
   let app: ReturnType<typeof createApp>;
+  let runtime: GatewayRuntime;
   let usageQueue: UsageQueue;
   let resolveReady!: (info: { address: string; port: number }) => void;
   let rejectReady!: (error: unknown) => void;
@@ -86,11 +89,19 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
       maxQueueSize: options.usageQueueOptions?.maxQueueSize,
     });
 
+    runtime = new GatewayRuntime({
+      db: dbConn.db,
+      yamlBaseline: config.gateway,
+      encryptionMasterKey: config.env.ENCRYPTION_MASTER_KEY,
+      logger,
+    });
+
     app = createApp({
       db: dbConn.db,
       sqlite: dbConn.sqlite,
       config,
       logger,
+      runtime,
       usageQueue,
       fetchImpl: options.fetchImpl,
     });
@@ -105,7 +116,7 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
         logger.info('server_started', {
           host: info.address,
           port: info.port,
-          providersLoaded: Object.keys(config.gateway.providers).length,
+          providersLoaded: runtime.getSnapshot().providers.size,
         });
         resolveReady({ address: info.address, port: info.port });
       },
@@ -232,6 +243,7 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
   return {
     server,
     app,
+    runtime,
     dbConn,
     usageQueue,
     logger,

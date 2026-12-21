@@ -6,8 +6,35 @@ export const envSchema = z.object({
   HOST: z.string().min(1).default('0.0.0.0'),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   DATABASE_PATH: z.string().min(1).default('./data/gateway.sqlite'),
-  CONFIG_PATH: z.string().min(1).default('./config/gateway.yaml'),
+  CONFIG_PATH: z.preprocess((v) => {
+    if (typeof v !== 'string') {
+      return v;
+    }
+    const trimmed = v.trim();
+    return trimmed === '' ? undefined : trimmed;
+  }, z.string().min(1).default('./config/gateway.yaml')),
   ADMIN_MASTER_KEY: z.string().trim().min(32, 'ADMIN_MASTER_KEY must be at least 32 characters'),
+  COOKIE_SECURE: z.preprocess((v) => {
+    if (v === undefined || v === null) {
+      return undefined;
+    }
+    if (typeof v === 'boolean') {
+      return v;
+    }
+    if (typeof v === 'string') {
+      const trimmed = v.trim().toLowerCase();
+      if (trimmed === '') {
+        return undefined;
+      }
+      if (trimmed === 'true' || trimmed === '1') {
+        return true;
+      }
+      if (trimmed === 'false' || trimmed === '0') {
+        return false;
+      }
+    }
+    return v;
+  }, z.boolean().optional()),
   ENCRYPTION_MASTER_KEY: z.preprocess(
     (v) => {
       if (typeof v !== 'string') {
@@ -42,7 +69,11 @@ export const providerKeySchema = z.object({
   apiKey: z.string().min(1),
 });
 
-const httpUrlSchema = z
+export const providerIdSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, 'provider id must match ^[a-z0-9][a-z0-9_-]{0,63}$');
+
+export const httpUrlSchema = z
   .string()
   .url()
   .refine(
@@ -154,4 +185,8 @@ export type GatewayConfig = z.infer<typeof gatewayConfigSchema>;
 export interface AppConfig {
   env: EnvConfig;
   gateway: GatewayConfig;
+}
+
+export function createDefaultGatewayConfig(): GatewayConfig {
+  return gatewayConfigSchema.parse({});
 }

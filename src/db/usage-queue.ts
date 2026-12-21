@@ -9,6 +9,8 @@ export const DEFAULT_USAGE_BATCH_SIZE = 50;
 export const DEFAULT_USAGE_FLUSH_INTERVAL_MS = 500;
 export const DEFAULT_USAGE_MAX_QUEUE_SIZE = 10000;
 
+export type UsageSource = 'api' | 'playground';
+
 export interface UsageRecordInput {
   requestId: string;
   virtualKeyId: string;
@@ -27,6 +29,7 @@ export interface UsageRecordInput {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   costUsd?: number;
+  source?: UsageSource;
   createdAt?: number;
 }
 
@@ -58,6 +61,7 @@ interface NormalizedUsageRecord {
   cacheReadTokens: number;
   cacheWriteTokens: number;
   costUsd: number;
+  source: UsageSource;
   createdAt: number;
 }
 
@@ -108,6 +112,7 @@ export class UsageQueue {
         cacheReadTokens: Math.max(0, Math.round(record.cacheReadTokens ?? 0)),
         cacheWriteTokens: Math.max(0, Math.round(record.cacheWriteTokens ?? 0)),
         costUsd: Math.max(0, record.costUsd ?? 0),
+        source: record.source ?? 'api',
         createdAt: record.createdAt ?? Date.now(),
       };
 

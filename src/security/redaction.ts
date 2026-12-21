@@ -89,6 +89,7 @@ const AIZA_REGEX = /\bAIza[0-9A-Za-z_-]{20,}/g;
 const INLINE_HEADER_KV_REGEX =
   /\b(proxy-authorization|authorization|x-api-key|x-goog-api-key|x-admin-key|api[-_]?key|set-cookie|cookie|admin[-_]?key|virtual[-_]?key|master[-_]?key)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi;
 const QUERY_SECRET_REGEX = /([?&](?:key|api_key|apikey|token)=)([^&#\s]+)/gi;
+const SESSION_COOKIE_REGEX = /\b(ai_gw_session)=([^\s;,'"]+)/gi;
 
 function normalizeFieldName(name: string): string {
   return name.toLowerCase();
@@ -107,12 +108,34 @@ export function redactString(input: string): string {
   return input
     .replace(BEARER_REGEX, `$1 ${REDACTED_VALUE}`)
     .replace(BASIC_REGEX, `$1 ${REDACTED_VALUE}`)
+    .replace(SESSION_COOKIE_REGEX, `$1=${REDACTED_VALUE}`)
     .replace(INLINE_HEADER_KV_REGEX, `$1$2 ${REDACTED_VALUE}`)
     .replace(QUERY_SECRET_REGEX, `$1${REDACTED_VALUE}`)
     .replace(VKEY_REGEX, REDACTED_VALUE)
     .replace(SK_ANT_REGEX, REDACTED_VALUE)
     .replace(SK_REGEX, REDACTED_VALUE)
     .replace(AIZA_REGEX, REDACTED_VALUE);
+}
+
+export function redactStringWithSecrets(input: string, rawSecrets: readonly string[]): string {
+  const candidates = new Set<string>();
+  for (const secret of rawSecrets) {
+    if (secret.length === 0) {
+      continue;
+    }
+    candidates.add(secret);
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret && encoded.length > 0) {
+      candidates.add(encoded);
+    }
+  }
+
+  let output = input;
+  const sorted = Array.from(candidates).sort((a, b) => b.length - a.length);
+  for (const candidate of sorted) {
+    output = output.replaceAll(candidate, REDACTED_VALUE);
+  }
+  return redactString(output);
 }
 
 export function redactHeaders(

@@ -68,6 +68,16 @@ export const SENSITIVE_FIELD_NAMES: ReadonlySet<string> = new Set([
   'text',
   'thinking',
   'candidates',
+  'reasoning_content',
+  'reasoningcontent',
+  'tool_calls',
+  'toolcalls',
+  'arguments',
+  'function_call',
+  'functioncall',
+  'function_response',
+  'functionresponse',
+  'parts',
 ]);
 
 const BEARER_REGEX = /\b(Bearer)\s+[^\s,;'"<>]+/gi;

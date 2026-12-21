@@ -1,5 +1,6 @@
 import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { redactString } from '../security/redaction.js';
 
 export interface ErrorPayloadInput {
   message: string;
@@ -16,7 +17,7 @@ export function sendErrorResponse(
   return c.json(
     {
       error: {
-        message: error.message,
+        message: redactString(error.message),
         type: error.type,
         param: error.param ?? null,
         code: error.code,

@@ -1,23 +1,78 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { createApp } from './app.js';
 import { loadAppConfig, loadDotEnvIfExists } from './config/loader.js';
+import type { AppConfig } from './config/schema.js';
 import { seedDefaultPricing } from './core/pricing.js';
-import { createDatabase } from './db/client.js';
+import { type DatabaseConnection, createDatabase } from './db/client.js';
 import { runMigrations } from './db/migrate.js';
-import { UsageQueue } from './db/usage-queue.js';
-import { createLogger } from './security/redaction.js';
+import { UsageQueue, type UsageQueueOptions } from './db/usage-queue.js';
+import { type Logger, createLogger } from './security/redaction.js';
 
-const SHUTDOWN_TIMEOUT_MS = 10000;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10000;
 
-function main(): void {
-  loadDotEnvIfExists();
+type ShutdownSignal = NodeJS.Signals | 'manual';
 
-  const config = loadAppConfig();
-  const logger = createLogger(config.env.LOG_LEVEL);
+interface ClosableHttpServer {
+  closeIdleConnections?: () => void;
+  closeAllConnections?: () => void;
+}
+
+export interface SignalTarget {
+  once: (event: NodeJS.Signals, listener: () => void) => unknown;
+  off: (event: NodeJS.Signals, listener: () => void) => unknown;
+}
+
+export interface StartServerOptions {
+  config?: AppConfig;
+  logger?: Logger;
+  fetchImpl?: typeof fetch;
+  usageQueueOptions?: Pick<UsageQueueOptions, 'batchSize' | 'flushIntervalMs' | 'maxQueueSize'>;
+  shutdownTimeoutMs?: number;
+  registerSignalHandlers?: boolean;
+  signalTarget?: SignalTarget;
+  onExit?: (code: number) => void;
+}
+
+export interface GatewayServerHandle {
+  server: ReturnType<typeof serve>;
+  app: ReturnType<typeof createApp>;
+  dbConn: DatabaseConnection;
+  usageQueue: UsageQueue;
+  logger: Logger;
+  ready: Promise<{ address: string; port: number }>;
+  shutdown: (signal?: ShutdownSignal) => Promise<number>;
+}
+
+export function startServer(options: StartServerOptions = {}): GatewayServerHandle {
+  const config = options.config ?? loadAppConfig();
+  const logger = options.logger ?? createLogger(config.env.LOG_LEVEL);
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
   const dbConn = createDatabase(config.env.DATABASE_PATH);
 
   let server: ReturnType<typeof serve>;
-  let usageQueue: UsageQueue | undefined;
+  let app: ReturnType<typeof createApp>;
+  let usageQueue: UsageQueue;
+  let resolveReady!: (info: { address: string; port: number }) => void;
+  let rejectReady!: (error: unknown) => void;
+  let readySettled = false;
+
+  const ready = new Promise<{ address: string; port: number }>((resolve, reject) => {
+    resolveReady = (info) => {
+      if (!readySettled) {
+        readySettled = true;
+        resolve(info);
+      }
+    };
+    rejectReady = (error) => {
+      if (!readySettled) {
+        readySettled = true;
+        reject(error);
+      }
+    };
+  });
+
   try {
     runMigrations(dbConn.db);
     seedDefaultPricing(dbConn.db);
@@ -25,14 +80,18 @@ function main(): void {
       db: dbConn.db,
       sqlite: dbConn.sqlite,
       logger,
+      batchSize: options.usageQueueOptions?.batchSize,
+      flushIntervalMs: options.usageQueueOptions?.flushIntervalMs,
+      maxQueueSize: options.usageQueueOptions?.maxQueueSize,
     });
 
-    const app = createApp({
+    app = createApp({
       db: dbConn.db,
       sqlite: dbConn.sqlite,
       config,
       logger,
       usageQueue,
+      fetchImpl: options.fetchImpl,
     });
 
     server = serve(
@@ -47,6 +106,7 @@ function main(): void {
           port: info.port,
           providersLoaded: Object.keys(config.gateway.providers).length,
         });
+        resolveReady({ address: info.address, port: info.port });
       },
     );
   } catch (error) {
@@ -54,49 +114,140 @@ function main(): void {
     throw error;
   }
 
+  let resourcesClosed = false;
   const closeResources = (): void => {
-    usageQueue?.stop();
+    if (resourcesClosed) {
+      return;
+    }
+    resourcesClosed = true;
+    usageQueue.stop();
     dbConn.close();
   };
 
+  const closableServer = server as unknown as ClosableHttpServer;
+  const signalTarget = options.signalTarget ?? process;
+  let signalsRemoved = false;
+
+  const onSigint = (): void => {
+    void shutdown('SIGINT');
+  };
+  const onSigterm = (): void => {
+    void shutdown('SIGTERM');
+  };
+
+  const removeSignalHandlers = (): void => {
+    if (!options.registerSignalHandlers || signalsRemoved) {
+      return;
+    }
+    signalsRemoved = true;
+    signalTarget.off('SIGINT', onSigint);
+    signalTarget.off('SIGTERM', onSigterm);
+  };
+
+  let shutdownPromise: Promise<number> | null = null;
   let shuttingDown = false;
+
+  const shutdown = (signal: ShutdownSignal = 'manual'): Promise<number> => {
+    if (shutdownPromise) {
+      return shutdownPromise;
+    }
+
+    shuttingDown = true;
+    removeSignalHandlers();
+    logger.info('server_shutdown_started', { signal });
+
+    shutdownPromise = new Promise<number>((resolve) => {
+      let settled = false;
+      const finish = (code: number): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        options.onExit?.(code);
+        resolve(code);
+      };
+
+      const forceTimer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        logger.warn('server_shutdown_timeout', { signal, timeoutMs: shutdownTimeoutMs });
+        closableServer.closeAllConnections?.();
+        closeResources();
+        finish(1);
+      }, shutdownTimeoutMs);
+      forceTimer.unref();
+
+      server.close((error) => {
+        clearTimeout(forceTimer);
+        if (settled) {
+          return;
+        }
+        if (error) {
+          logger.error('server_shutdown_error', { signal, error });
+        }
+        closeResources();
+        logger.info('server_shutdown_completed', { signal });
+        finish(error ? 1 : 0);
+      });
+
+      closableServer.closeIdleConnections?.();
+    });
+
+    return shutdownPromise;
+  };
+
   server.once('error', (error) => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
+    removeSignalHandlers();
     logger.error('server_error', { error });
     closeResources();
-    process.exit(1);
+    rejectReady(error);
+    options.onExit?.(1);
   });
 
-  const shutdown = (signal: NodeJS.Signals): void => {
-    if (shuttingDown) {
-      return;
-    }
-    shuttingDown = true;
-    logger.info('server_shutdown_started', { signal });
+  if (options.registerSignalHandlers) {
+    signalTarget.once('SIGINT', onSigint);
+    signalTarget.once('SIGTERM', onSigterm);
+  }
 
-    const forceTimer = setTimeout(() => {
-      logger.warn('server_shutdown_timeout', { signal, timeoutMs: SHUTDOWN_TIMEOUT_MS });
-      closeResources();
-      process.exit(1);
-    }, SHUTDOWN_TIMEOUT_MS);
-    forceTimer.unref();
-
-    server.close((error) => {
-      clearTimeout(forceTimer);
-      if (error) {
-        logger.error('server_shutdown_error', { signal, error });
-      }
-      closeResources();
-      logger.info('server_shutdown_completed', { signal });
-      process.exit(error ? 1 : 0);
-    });
+  return {
+    server,
+    app,
+    dbConn,
+    usageQueue,
+    logger,
+    ready,
+    shutdown,
   };
-
-  process.once('SIGINT', () => shutdown('SIGINT'));
-  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
-main();
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) {
+    return false;
+  }
+  const resolvedEntry = path.resolve(entry);
+  const currentFile = fileURLToPath(import.meta.url);
+  if (process.platform === 'win32') {
+    return resolvedEntry.toLowerCase() === currentFile.toLowerCase();
+  }
+  return resolvedEntry === currentFile;
+}
+
+function main(): void {
+  loadDotEnvIfExists();
+  startServer({
+    registerSignalHandlers: true,
+    onExit: (code) => {
+      process.exit(code);
+    },
+  });
+}
+
+if (isMainModule()) {
+  main();
+}

@@ -1,0 +1,25 @@
+services:
+  ai-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-gateway
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8787
+      DATABASE_PATH: /app/data/gateway.sqlite
+      CONFIG_PATH: /app/config/gateway.yaml
+    ports:
+      - "${PORT:-8787}:8787"
+    volumes:
+      - ./config/gateway.yaml:/app/config/gateway.yaml:ro
+      - ai_gateway_data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    stop_grace_period: 15s
+
+volumes:
+  ai_gateway_data:

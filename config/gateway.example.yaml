@@ -1,3 +1,5 @@
+# Copy to config/gateway.yaml before running.
+# Every active env:VAR_NAME reference MUST be set in .env (remove or comment out unused providers).
 server:
   requestTimeoutMs: 120000
   connectTimeoutMs: 15000
@@ -41,6 +43,20 @@ providers:
       - label: opencode-zen-1
         apiKey: env:OPENCODE_ZEN_KEY_1
 
+  # OpenRouter example (uncomment and set OPENROUTER_KEY_1 in .env):
+  # openrouter:
+  #   type: openai_compat
+  #   baseUrl: https://openrouter.ai/api/v1
+  #   supportsStreamIncludeUsage: true
+  #   defaultHeaders:
+  #     HTTP-Referer: http://localhost:8787
+  #     X-Title: Unified AI Provider
+  #   keys:
+  #     - label: openrouter-1
+  #       apiKey: env:OPENROUTER_KEY_1
+
+  # Docker Compose uses host.docker.internal via extra_hosts.
+  # When running locally outside Docker, change baseUrl to http://127.0.0.1:11434/v1.
   ollama-local:
     type: openai_compat
     baseUrl: http://host.docker.internal:11434/v1

@@ -1280,4 +1280,412 @@ describe('v1 gateway integration (mock HTTP upstream)', () => {
       statusCode: 503,
     });
   });
+
+  it('performs cross-provider streaming fallback Anthropic 429 -> Gemini SSE 200 with usage & cost', async () => {
+    const geminiSseFixture = readFileSync(
+      path.join(FIXTURES_ROOT, 'gemini/stream-text.sse'),
+      'utf8',
+    );
+    let anthropicHits = 0;
+    let geminiHits = 0;
+
+    const anthropicServer = await startMockUpstream((_req, res) => {
+      anthropicHits += 1;
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '30' });
+      res.end(
+        JSON.stringify({
+          type: 'error',
+          error: { type: 'rate_limit_error', message: 'rate limited' },
+        }),
+      );
+    });
+    const geminiServer = await startMockUpstream((_req, res) => {
+      geminiHits += 1;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(geminiSseFixture);
+    });
+    mockServers.push(anthropicServer, geminiServer);
+
+    const dir = mkdtempSync(path.join(tmpdir(), 'ai-gateway-stream-fallback-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'gateway.sqlite');
+    const conn = createDatabase(dbPath);
+    openConns.push(conn);
+    runMigrations(conn.db);
+    seedDefaultPricing(conn.db);
+
+    const logger = createLogger('warn', () => {});
+    const usageQueue = new UsageQueue({
+      db: conn.db,
+      sqlite: conn.sqlite,
+      logger,
+      batchSize: 50,
+      flushIntervalMs: 5000,
+    });
+    queues.push(usageQueue);
+
+    const config: AppConfig = {
+      env: {
+        PORT: 0,
+        HOST: '127.0.0.1',
+        LOG_LEVEL: 'warn',
+        DATABASE_PATH: dbPath,
+        CONFIG_PATH: './config/gateway.example.yaml',
+        ADMIN_MASTER_KEY: ADMIN_KEY,
+        ENCRYPTION_MASTER_KEY: undefined,
+      },
+      gateway: {
+        server: { requestTimeoutMs: 5000, connectTimeoutMs: 2000, defaultMaxTokens: 4096 },
+        resilience: {
+          rateLimitCooldownMs: 30000,
+          maxCooldownMs: 300000,
+          consecutiveErrorsToTrip: 3,
+          circuitOpenMs: 30000,
+        },
+        providers: {
+          anthropic: {
+            type: 'anthropic',
+            baseUrl: anthropicServer.url.replace(/\/v1$/, ''),
+            keys: [{ label: 'ant-1', apiKey: 'sk-ant-stream-fallback-1' }],
+          },
+          gemini: {
+            type: 'gemini',
+            baseUrl: geminiServer.url.replace(/\/v1$/, ''),
+            keys: [{ label: 'gem-1', apiKey: 'AIzaSyStreamFallbackKey1234567890' }],
+          },
+        },
+        aliases: {
+          smart: {
+            targets: [
+              { provider: 'anthropic', model: 'claude-sonnet-4-5' },
+              { provider: 'gemini', model: 'gemini-2.5-pro' },
+            ],
+          },
+        },
+        allowDirectProviderPrefix: true,
+      },
+    };
+
+    const keyPool = new KeyPool({
+      providers: config.gateway.providers,
+      resilience: config.gateway.resilience,
+      logger,
+    });
+    const app = createApp({
+      db: conn.db,
+      sqlite: conn.sqlite,
+      config,
+      logger,
+      keyPool,
+      pricing: new PricingService({ db: conn.db }),
+      usageQueue,
+    });
+    const vkey = createVirtualKey(conn.db, { name: 'stream-fallback-app', allowedModels: null });
+
+    const res = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'smart',
+        stream: true,
+        stream_options: { include_usage: true },
+        messages: [{ role: 'user', content: 'stream fallback test' }],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Gateway-Provider')).toBe('gemini');
+    expect(res.headers.get('X-Gateway-Model')).toBe('gemini-2.5-pro');
+    expect(res.headers.get('X-Gateway-Fallback-Count')).toBe('1');
+    expect(anthropicHits).toBe(1);
+    expect(geminiHits).toBe(1);
+
+    const sseText = await res.text();
+    expect(sseText).toContain('Đang suy luận...');
+    expect(sseText).toContain('Xin chào ');
+    expect(sseText).toContain('thế giới 🚀!');
+    expect(sseText).toContain('"choices":[]');
+    expect(sseText).toContain('data: [DONE]');
+
+    const antStatus = keyPool.getProvidersStatus().find((p) => p.providerId === 'anthropic');
+    expect(antStatus?.keys[0]?.status).toBe('cooldown');
+
+    usageQueue.flushNow();
+    const rows = conn.db.select().from(usageLogs).where(eq(usageLogs.virtualKeyId, vkey.id)).all();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      resolvedProvider: 'gemini',
+      resolvedModel: 'gemini-2.5-pro',
+      isStream: 1,
+      statusCode: 200,
+      fallbackCount: 1,
+    });
+    expect(rows[0]?.costUsd).toBeGreaterThan(0);
+  });
+
+  it('supports end-to-end multi-turn tool calling via /v1/chat/completions for Anthropic and Gemini', async () => {
+    const antTurn1 = readFileSync(
+      path.join(FIXTURES_ROOT, 'anthropic/tool-calling-turn1.json'),
+      'utf8',
+    );
+    const antTurn2 = readFileSync(
+      path.join(FIXTURES_ROOT, 'anthropic/tool-calling-turn2.json'),
+      'utf8',
+    );
+    const gemTurn1 = readFileSync(
+      path.join(FIXTURES_ROOT, 'gemini/tool-calling-turn1.json'),
+      'utf8',
+    );
+    const gemTurn2 = readFileSync(
+      path.join(FIXTURES_ROOT, 'gemini/tool-calling-turn2.json'),
+      'utf8',
+    );
+
+    const antBodies: Array<Record<string, unknown>> = [];
+    const gemBodies: Array<Record<string, unknown>> = [];
+
+    const anthropicServer = await startMockUpstream((_req, res, body) => {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      antBodies.push(parsed);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(antBodies.length === 1 ? antTurn1 : antTurn2);
+    });
+    const geminiServer = await startMockUpstream((_req, res, body) => {
+      const parsed = JSON.parse(body) as Record<string, unknown>;
+      gemBodies.push(parsed);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(gemBodies.length === 1 ? gemTurn1 : gemTurn2);
+    });
+    mockServers.push(anthropicServer, geminiServer);
+
+    const dir = mkdtempSync(path.join(tmpdir(), 'ai-gateway-e2e-tools-'));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, 'gateway.sqlite');
+    const conn = createDatabase(dbPath);
+    openConns.push(conn);
+    runMigrations(conn.db);
+    seedDefaultPricing(conn.db);
+
+    const logger = createLogger('warn', () => {});
+    const usageQueue = new UsageQueue({
+      db: conn.db,
+      sqlite: conn.sqlite,
+      logger,
+      batchSize: 50,
+      flushIntervalMs: 5000,
+    });
+    queues.push(usageQueue);
+
+    const config: AppConfig = {
+      env: {
+        PORT: 0,
+        HOST: '127.0.0.1',
+        LOG_LEVEL: 'warn',
+        DATABASE_PATH: dbPath,
+        CONFIG_PATH: './config/gateway.example.yaml',
+        ADMIN_MASTER_KEY: ADMIN_KEY,
+        ENCRYPTION_MASTER_KEY: undefined,
+      },
+      gateway: {
+        server: { requestTimeoutMs: 5000, connectTimeoutMs: 2000, defaultMaxTokens: 4096 },
+        resilience: {
+          rateLimitCooldownMs: 30000,
+          maxCooldownMs: 300000,
+          consecutiveErrorsToTrip: 3,
+          circuitOpenMs: 30000,
+        },
+        providers: {
+          anthropic: {
+            type: 'anthropic',
+            baseUrl: anthropicServer.url.replace(/\/v1$/, ''),
+            keys: [{ label: 'ant-1', apiKey: 'sk-ant-tools-1' }],
+          },
+          gemini: {
+            type: 'gemini',
+            baseUrl: geminiServer.url.replace(/\/v1$/, ''),
+            keys: [{ label: 'gem-1', apiKey: 'AIzaSyToolsKey1234567890' }],
+          },
+        },
+        aliases: {},
+        allowDirectProviderPrefix: true,
+      },
+    };
+
+    const app = createApp({
+      db: conn.db,
+      sqlite: conn.sqlite,
+      config,
+      logger,
+      pricing: new PricingService({ db: conn.db }),
+      usageQueue,
+    });
+    const vkey = createVirtualKey(conn.db, { name: 'tools-app', allowedModels: null });
+
+    const tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'get_weather',
+          description: 'Get weather',
+          parameters: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              city: { type: 'string' },
+              unit: { type: 'string' },
+            },
+            required: ['city'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'get_time',
+          description: 'Get time',
+          parameters: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              timezone: { type: 'string' },
+            },
+            required: ['timezone'],
+          },
+        },
+      },
+    ];
+
+    type ToolCallPayload = {
+      id: string;
+      type: string;
+      function: { name: string; arguments: string };
+    };
+    type CompletionPayload = {
+      choices: Array<{
+        finish_reason: string;
+        message: { role: string; content: string | null; tool_calls?: ToolCallPayload[] };
+      }>;
+    };
+
+    // Anthropic Turn 1 -> Turn 2
+    const antRes1 = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'anthropic/claude-sonnet-4-5',
+        messages: [{ role: 'user', content: 'Weather in Hanoi and local time?' }],
+        tools,
+      }),
+    });
+    expect(antRes1.status).toBe(200);
+    const antBody1 = (await antRes1.json()) as CompletionPayload;
+    expect(antBody1.choices[0]?.finish_reason).toBe('tool_calls');
+    const antCalls = antBody1.choices[0]?.message.tool_calls ?? [];
+    expect(antCalls).toHaveLength(2);
+
+    const antRes2 = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'anthropic/claude-sonnet-4-5',
+        messages: [
+          { role: 'user', content: 'Weather in Hanoi and local time?' },
+          {
+            role: 'assistant',
+            content: antBody1.choices[0]?.message.content ?? null,
+            tool_calls: antCalls,
+          },
+          { role: 'tool', tool_call_id: antCalls[0]?.id ?? '', content: '{"tempC":28}' },
+          { role: 'tool', tool_call_id: antCalls[1]?.id ?? '', content: '{"time":"14:30"}' },
+        ],
+        tools,
+      }),
+    });
+    expect(antRes2.status).toBe(200);
+    const antBody2 = (await antRes2.json()) as CompletionPayload;
+    expect(antBody2.choices[0]?.finish_reason).toBe('stop');
+    expect(antBody2.choices[0]?.message.content).toContain('28°C');
+
+    const antTurn2Messages = antBodies[1]?.messages as Array<{
+      role: string;
+      content: Array<{ type: string; tool_use_id?: string }>;
+    }>;
+    expect(antTurn2Messages[2]?.role).toBe('user');
+    expect(antTurn2Messages[2]?.content.map((b) => b.type)).toEqual(['tool_result', 'tool_result']);
+
+    // Gemini Turn 1 -> Turn 2 (without tool.name on role: 'tool' messages)
+    const gemRes1 = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gemini/gemini-2.5-pro',
+        messages: [{ role: 'user', content: 'Weather in Hanoi and local time?' }],
+        tools,
+      }),
+    });
+    expect(gemRes1.status).toBe(200);
+    const gemBody1 = (await gemRes1.json()) as CompletionPayload;
+    expect(gemBody1.choices[0]?.finish_reason).toBe('tool_calls');
+    const gemCalls = gemBody1.choices[0]?.message.tool_calls ?? [];
+    expect(gemCalls).toHaveLength(2);
+    expect(gemCalls[0]?.id).toBe('call_existing_1');
+    expect(gemCalls[1]?.id.startsWith('call_gemini_')).toBe(true);
+
+    const gemTurn1Tools = gemBodies[0]?.tools as Array<{
+      functionDeclarations: Array<{ parameters?: Record<string, unknown> }>;
+    }>;
+    expect(gemTurn1Tools[0]?.functionDeclarations[0]?.parameters).not.toHaveProperty('$schema');
+    expect(gemTurn1Tools[0]?.functionDeclarations[0]?.parameters).not.toHaveProperty(
+      'additionalProperties',
+    );
+
+    const gemRes2 = await app.request('/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${vkey.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gemini/gemini-2.5-pro',
+        messages: [
+          { role: 'user', content: 'Weather in Hanoi and local time?' },
+          {
+            role: 'assistant',
+            content: gemBody1.choices[0]?.message.content ?? null,
+            tool_calls: gemCalls,
+          },
+          { role: 'tool', tool_call_id: gemCalls[0]?.id ?? '', content: '{"tempC":28}' },
+          { role: 'tool', tool_call_id: gemCalls[1]?.id ?? '', content: '{"time":"14:30"}' },
+        ],
+        tools,
+      }),
+    });
+    expect(gemRes2.status).toBe(200);
+    const gemBody2 = (await gemRes2.json()) as CompletionPayload;
+    expect(gemBody2.choices[0]?.finish_reason).toBe('stop');
+    expect(gemBody2.choices[0]?.message.content).toContain('14:30');
+
+    const gemTurn2Contents = gemBodies[1]?.contents as Array<{
+      role: string;
+      parts: Array<{ functionResponse?: { name: string } }>;
+    }>;
+    expect(gemTurn2Contents[2]?.role).toBe('user');
+    expect(gemTurn2Contents[2]?.parts.map((p) => p.functionResponse?.name)).toEqual([
+      'get_weather',
+      'get_time',
+    ]);
+  });
 });

@@ -905,4 +905,41 @@ describe('GeminiUpstreamAdapter (golden fixtures & schema sanitizer)', () => {
       finishReason: 'content_filter',
     });
   });
+
+  it('sanitizeGeminiSchema preserves property names "title" and "default" inside properties', () => {
+    const sanitized = sanitizeGeminiSchema({
+      type: 'object',
+      title: 'DocumentMeta',
+      default: {},
+      properties: {
+        title: {
+          type: 'string',
+          title: 'TitleKeywordShouldBeStripped',
+          default: 'Untitled',
+          description: 'Document title',
+        },
+        default: {
+          type: 'boolean',
+          default: false,
+          description: 'Whether this is the default profile',
+        },
+      },
+      required: ['title', 'default'],
+    });
+
+    expect(sanitized).toEqual({
+      type: 'object',
+      properties: {
+        title: {
+          type: 'string',
+          description: 'Document title',
+        },
+        default: {
+          type: 'boolean',
+          description: 'Whether this is the default profile',
+        },
+      },
+      required: ['title', 'default'],
+    });
+  });
 });

@@ -284,7 +284,7 @@ export function parseOpenAIChatRequest(
     stream: data.stream,
     temperature: data.temperature,
     topP: data.top_p,
-    maxTokens: data.max_tokens ?? data.max_completion_tokens,
+    maxTokens: data.max_completion_tokens ?? data.max_tokens,
     stopSequences,
     responseFormat,
   };

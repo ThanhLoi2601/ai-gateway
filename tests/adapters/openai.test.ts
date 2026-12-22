@@ -7,7 +7,11 @@ import {
   serializeOpenAIChatResponse,
   serializeOpenAIChatStream,
 } from '../../src/adapters/inbound/openai-chat.js';
-import { OpenAIUpstreamAdapter, buildUpstreamHeaders } from '../../src/adapters/upstream/openai.js';
+import {
+  OpenAIUpstreamAdapter,
+  buildOpenAIRequestBody,
+  buildUpstreamHeaders,
+} from '../../src/adapters/upstream/openai.js';
 import type { ProviderConfig } from '../../src/config/schema.js';
 import type { CanonicalStreamEvent } from '../../src/core/canonical.js';
 import {
@@ -116,6 +120,8 @@ describe('OpenAI inbound & upstream adapters (golden fixtures)', () => {
     expect(capturedHeaders.get('x-title')).toBe('ai-gateway-test');
     expect(capturedBody.stream).toBe(false);
     expect(capturedBody.stream_options).toBeUndefined();
+    expect(capturedBody.max_completion_tokens).toBe(256);
+    expect(capturedBody.max_tokens).toBeUndefined();
 
     expect(canonicalResponse.id).toBe('chatcmpl-text-001');
     expect(canonicalResponse.finishReason).toBe('stop');
@@ -630,5 +636,81 @@ describe('OpenAI inbound & upstream adapters (golden fixtures)', () => {
         // drain
       }
     }).rejects.toMatchObject({ status: 422, failureKind: 'client_error' });
+  });
+
+  it('parses inbound max_completion_tokens with precedence over max_tokens', () => {
+    const withCompletionTokens = parseOpenAIChatRequest(
+      {
+        model: 'gpt-6-luna',
+        messages: [{ role: 'user', content: 'hi' }],
+        max_completion_tokens: 512,
+      },
+      'req-max-1',
+    );
+    expect(withCompletionTokens.canonicalRequest.maxTokens).toBe(512);
+
+    const withLegacyMaxTokens = parseOpenAIChatRequest(
+      {
+        model: 'gpt-4.1',
+        messages: [{ role: 'user', content: 'hi' }],
+        max_tokens: 256,
+      },
+      'req-max-2',
+    );
+    expect(withLegacyMaxTokens.canonicalRequest.maxTokens).toBe(256);
+
+    const withBoth = parseOpenAIChatRequest(
+      {
+        model: 'gpt-6-luna',
+        messages: [{ role: 'user', content: 'hi' }],
+        max_tokens: 128,
+        max_completion_tokens: 1024,
+      },
+      'req-max-3',
+    );
+    expect(withBoth.canonicalRequest.maxTokens).toBe(1024);
+  });
+
+  it('sends max_completion_tokens for openai provider and selects max_completion_tokens vs max_tokens for openai_compat by model family', () => {
+    const compatProvider: ProviderConfig = {
+      type: 'openai_compat',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      supportsStreamIncludeUsage: true,
+      keys: [{ label: 'compat', apiKey: 'sk-compat' }],
+    };
+
+    const makeRequest = (model: string, maxTokens?: number) => ({
+      requestId: `req-${model}`,
+      model,
+      messages: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'hi' }] }],
+      stream: false,
+      maxTokens,
+    });
+
+    // provider.type === 'openai' always uses max_completion_tokens
+    for (const model of ['gpt-6-luna', 'gpt-4.1', 'o3']) {
+      const body = buildOpenAIRequestBody(makeRequest(model, 512), OPENAI_PROVIDER);
+      expect(body.max_completion_tokens).toBe(512);
+      expect(body.max_tokens).toBeUndefined();
+    }
+
+    // provider.type === 'openai_compat' uses max_tokens for generic/older models
+    for (const model of ['llama3', 'claude-sonnet-4-5', 'gpt-4.1']) {
+      const body = buildOpenAIRequestBody(makeRequest(model, 300), compatProvider);
+      expect(body.max_tokens).toBe(300);
+      expect(body.max_completion_tokens).toBeUndefined();
+    }
+
+    // provider.type === 'openai_compat' uses max_completion_tokens for newer OpenAI families (with or without vendor prefix)
+    for (const model of ['openai/gpt-6-luna', 'gpt-5', 'o3-mini', 'openai/o4-mini']) {
+      const body = buildOpenAIRequestBody(makeRequest(model, 768), compatProvider);
+      expect(body.max_completion_tokens).toBe(768);
+      expect(body.max_tokens).toBeUndefined();
+    }
+
+    // Omits both when maxTokens is undefined
+    const noMaxBody = buildOpenAIRequestBody(makeRequest('gpt-6-luna'), OPENAI_PROVIDER);
+    expect(noMaxBody.max_completion_tokens).toBeUndefined();
+    expect(noMaxBody.max_tokens).toBeUndefined();
   });
 });

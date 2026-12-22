@@ -161,6 +161,16 @@ function serializeMessages(messages: CanonicalMessage[]): Array<Record<string, u
   return serialized;
 }
 
+const MAX_COMPLETION_TOKENS_MODEL_RE = /^(o[1-9](?:[-.]|$)|gpt-(?:[5-9]|[1-9]\d+)(?:[-.]|$))/i;
+
+function shouldUseMaxCompletionTokens(model: string, providerType: ProviderType): boolean {
+  if (providerType === 'openai') {
+    return true;
+  }
+  const normalizedModel = model.trim().replace(/^(?:[^/]+\/)+/, '');
+  return MAX_COMPLETION_TOKENS_MODEL_RE.test(normalizedModel);
+}
+
 export function buildOpenAIRequestBody(
   request: CanonicalRequest,
   providerConfig: ProviderConfig,
@@ -208,7 +218,11 @@ export function buildOpenAIRequestBody(
     body.top_p = request.topP;
   }
   if (request.maxTokens !== undefined) {
-    body.max_tokens = request.maxTokens;
+    if (shouldUseMaxCompletionTokens(request.model, providerConfig.type)) {
+      body.max_completion_tokens = request.maxTokens;
+    } else {
+      body.max_tokens = request.maxTokens;
+    }
   }
   if (request.stopSequences && request.stopSequences.length > 0) {
     body.stop = request.stopSequences;

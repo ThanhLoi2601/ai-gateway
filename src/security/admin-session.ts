@@ -11,6 +11,7 @@ const EPOCH_SEC_REGEX = /^\d+$/;
 
 export const DEFAULT_LOGIN_MAX_ATTEMPTS = 10;
 export const DEFAULT_LOGIN_WINDOW_MS = 5 * 60 * 1000;
+export const DEFAULT_LOGIN_MAX_TRACKED_IPS = 10_000;
 
 export interface SignedAdminSession {
   cookieValue: string;
@@ -147,6 +148,7 @@ export function shouldUseSecureCookie(
 export interface LoginRateLimiterOptions {
   maxAttempts?: number;
   windowMs?: number;
+  maxTrackedIps?: number;
   now?: () => number;
 }
 
@@ -155,12 +157,14 @@ export type RateLimitCheckResult = { allowed: true } | { allowed: false; retryAf
 export class LoginRateLimiter {
   private readonly maxAttempts: number;
   private readonly windowMs: number;
+  private readonly maxTrackedIps: number;
   private readonly now: () => number;
   private readonly failures = new Map<string, number[]>();
 
   constructor(options: LoginRateLimiterOptions = {}) {
     this.maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_LOGIN_MAX_ATTEMPTS);
     this.windowMs = Math.max(1000, options.windowMs ?? DEFAULT_LOGIN_WINDOW_MS);
+    this.maxTrackedIps = Math.max(1, options.maxTrackedIps ?? DEFAULT_LOGIN_MAX_TRACKED_IPS);
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -181,12 +185,39 @@ export class LoginRateLimiter {
   recordFailure(ip: string): void {
     const nowMs = this.now();
     const active = this.prune(ip, nowMs);
+    if (!this.failures.has(ip) && this.failures.size >= this.maxTrackedIps) {
+      this.pruneExpiredEntries(nowMs);
+      while (this.failures.size >= this.maxTrackedIps) {
+        const oldestKey = this.failures.keys().next().value;
+        if (oldestKey === undefined) {
+          break;
+        }
+        this.failures.delete(oldestKey);
+      }
+    }
     active.push(nowMs);
+    this.failures.delete(ip);
     this.failures.set(ip, active);
   }
 
   reset(ip: string): void {
     this.failures.delete(ip);
+  }
+
+  getTrackedIpCount(): number {
+    return this.failures.size;
+  }
+
+  private pruneExpiredEntries(nowMs: number): void {
+    const cutoff = nowMs - this.windowMs;
+    for (const [key, timestamps] of this.failures.entries()) {
+      const active = timestamps.filter((ts) => ts > cutoff);
+      if (active.length === 0) {
+        this.failures.delete(key);
+      } else if (active.length !== timestamps.length) {
+        this.failures.set(key, active);
+      }
+    }
   }
 
   private prune(ip: string, nowMs: number): number[] {

@@ -107,6 +107,21 @@ function roundMs(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+export function getVirtualKeySpendSince(
+  db: AppDatabase,
+  virtualKeyId: string,
+  sinceMs: number,
+): number {
+  const row = db
+    .select({
+      costUsd: sql<number>`COALESCE(SUM(${usageLogs.costUsd}), 0)`,
+    })
+    .from(usageLogs)
+    .where(and(eq(usageLogs.virtualKeyId, virtualKeyId), gte(usageLogs.createdAt, sinceMs)))
+    .get();
+  return roundUsd(Number(row?.costUsd ?? 0));
+}
+
 export function queryUsageSummary(
   db: AppDatabase,
   filters: UsageQueryFilters = {},

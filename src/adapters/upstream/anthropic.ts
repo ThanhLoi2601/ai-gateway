@@ -52,7 +52,10 @@ function mapStopReason(raw: unknown): CanonicalFinishReason {
   }
 }
 
-function parseUsageFields(raw: unknown, existing?: CanonicalUsage): CanonicalUsage | undefined {
+export function parseAnthropicUsageFields(
+  raw: unknown,
+  existing?: CanonicalUsage,
+): CanonicalUsage | undefined {
   if (!isRecord(raw)) {
     return existing;
   }
@@ -160,6 +163,14 @@ export function buildAnthropicUrl(baseUrl: string): string {
     return `${trimmed}/messages`;
   }
   return `${trimmed}/v1/messages`;
+}
+
+export function buildAnthropicCountTokensUrl(baseUrl: string): string {
+  const trimmed = baseUrl.replace(/\/+$/, '');
+  if (trimmed.endsWith('/v1')) {
+    return `${trimmed}/messages/count_tokens`;
+  }
+  return `${trimmed}/v1/messages/count_tokens`;
 }
 
 export function buildAnthropicHeaders(
@@ -307,7 +318,7 @@ export function buildAnthropicRequestBody(
   return body;
 }
 
-function mapAnthropicErrorPayload(
+export function mapAnthropicErrorPayload(
   payload: Record<string, unknown>,
   providerId: string,
   model: string,
@@ -459,7 +470,7 @@ function mapAnthropicErrorPayload(
   });
 }
 
-function mapAnthropicHttpError(params: {
+export function mapAnthropicHttpError(params: {
   status: number;
   bodyText: string;
   retryAfterHeader: string | null;
@@ -577,7 +588,7 @@ function parseAnthropicResponse(
         ? 'tool_calls'
         : 'stop';
 
-  const usage = parseUsageFields(payload.usage) ?? { inputTokens: 0, outputTokens: 0 };
+  const usage = parseAnthropicUsageFields(payload.usage) ?? { inputTokens: 0, outputTokens: 0 };
 
   return {
     id,
@@ -821,7 +832,7 @@ export class AnthropicUpstreamAdapter implements UpstreamAdapter {
             const msg = isRecord(parsed.message) ? parsed.message : undefined;
             const id = msg && typeof msg.id === 'string' ? msg.id : fallbackId;
             const model = msg && typeof msg.model === 'string' ? msg.model : requestModel;
-            latestUsage = parseUsageFields(msg?.usage, latestUsage);
+            latestUsage = parseAnthropicUsageFields(msg?.usage, latestUsage);
             if (!started) {
               started = true;
               yield { type: 'message_start', id, model };
@@ -968,7 +979,7 @@ export class AnthropicUpstreamAdapter implements UpstreamAdapter {
             if (delta && typeof delta.stop_reason === 'string') {
               finishReason = mapStopReason(delta.stop_reason);
             }
-            latestUsage = parseUsageFields(parsed.usage, latestUsage);
+            latestUsage = parseAnthropicUsageFields(parsed.usage, latestUsage);
             continue;
           }
 

@@ -18,22 +18,25 @@ const loginBodySchema = z.object({
 export interface AdminAuthRoutesOptions {
   adminMasterKey: string;
   cookieSecure?: boolean;
+  trustProxy?: boolean;
   rateLimiter?: LoginRateLimiter;
   now?: () => number;
 }
 
-function extractClientIp(c: Context): string {
-  const forwardedFor = c.req.header('x-forwarded-for');
-  if (forwardedFor) {
-    const firstIp = forwardedFor.split(',')[0]?.trim();
-    if (firstIp) {
-      return firstIp;
+function extractClientIp(c: Context, trustProxy: boolean): string {
+  if (trustProxy) {
+    const forwardedFor = c.req.header('x-forwarded-for');
+    if (forwardedFor) {
+      const firstIp = forwardedFor.split(',')[0]?.trim();
+      if (firstIp) {
+        return firstIp;
+      }
     }
-  }
 
-  const realIp = c.req.header('x-real-ip')?.trim();
-  if (realIp) {
-    return realIp;
+    const realIp = c.req.header('x-real-ip')?.trim();
+    if (realIp) {
+      return realIp;
+    }
   }
 
   const rawEnv = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
@@ -50,11 +53,12 @@ export function createAdminAuthRoutes(
 ): Hono<{ Variables: GatewayVariables }> {
   const auth = new Hono<{ Variables: GatewayVariables }>();
   const cookieSecure = options.cookieSecure ?? false;
+  const trustProxy = options.trustProxy ?? false;
   const now = options.now ?? (() => Date.now());
   const rateLimiter = options.rateLimiter ?? new LoginRateLimiter({ now });
 
   auth.post('/login', async (c) => {
-    const clientIp = extractClientIp(c);
+    const clientIp = extractClientIp(c, trustProxy);
     const limitStatus = rateLimiter.check(clientIp);
     if (!limitStatus.allowed) {
       c.header('Retry-After', String(limitStatus.retryAfterSec));

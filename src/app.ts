@@ -16,7 +16,11 @@ import { UsageQueue } from './db/usage-queue.js';
 import type { GatewayVariables } from './middleware/virtual-key-auth.js';
 import { createAdminRoutes } from './routes/admin.js';
 import { createHealthRoutes } from './routes/health.js';
-import { sendErrorResponse } from './routes/http-errors.js';
+import {
+  isAnthropicMessagesPath,
+  sendAnthropicErrorResponse,
+  sendErrorResponse,
+} from './routes/http-errors.js';
 import { createV1Routes } from './routes/v1.js';
 import type { LoginRateLimiter } from './security/admin-session.js';
 import { type Logger, createLogger } from './security/redaction.js';
@@ -110,6 +114,8 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       db: options.db,
       runtime,
       executor,
+      usageQueue,
+      now: options.now,
     }),
   );
 
@@ -119,6 +125,7 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       db: options.db,
       adminMasterKey: options.config.env.ADMIN_MASTER_KEY,
       cookieSecure: options.config.env.COOKIE_SECURE ?? false,
+      trustProxy: options.config.env.TRUST_PROXY ?? false,
       rateLimiter: options.rateLimiter,
       now: options.now,
       runtime,
@@ -129,6 +136,13 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
   );
 
   app.notFound((c) => {
+    if (isAnthropicMessagesPath(c.req.path)) {
+      return sendAnthropicErrorResponse(c, 404, {
+        message: 'Route not found',
+        type: 'not_found_error',
+        code: 'not_found',
+      });
+    }
     return sendErrorResponse(c, 404, {
       message: 'Route not found',
       type: 'not_found_error',
@@ -138,6 +152,13 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
 
   app.onError((error, c) => {
     if (error instanceof GatewayError) {
+      if (isAnthropicMessagesPath(c.req.path)) {
+        return sendAnthropicErrorResponse(c, error.status, {
+          message: error.message,
+          type: error.type,
+          code: error.code,
+        });
+      }
       return sendErrorResponse(c, error.status, {
         message: error.message,
         type: error.type,
@@ -153,6 +174,13 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       error,
     });
 
+    if (isAnthropicMessagesPath(c.req.path)) {
+      return sendAnthropicErrorResponse(c, 500, {
+        message: 'Internal server error',
+        type: 'api_error',
+        code: 'internal_server_error',
+      });
+    }
     return sendErrorResponse(c, 500, {
       message: 'Internal server error',
       type: 'api_error',

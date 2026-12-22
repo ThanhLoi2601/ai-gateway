@@ -170,6 +170,16 @@ export class UsageQueue {
     return this.pending.length;
   }
 
+  getPendingCostForVirtualKey(virtualKeyId: string, sinceMs: number): number {
+    let total = 0;
+    for (const item of this.pending) {
+      if (item.virtualKeyId === virtualKeyId && item.createdAt >= sinceMs) {
+        total += item.costUsd;
+      }
+    }
+    return total;
+  }
+
   private clearTimer(): void {
     if (this.timer) {
       clearTimeout(this.timer);

@@ -1,0 +1,108 @@
+{
+  "model": "claude-sonnet-4-5",
+  "max_tokens": 2048,
+  "stream": true,
+  "temperature": 0.2,
+  "top_p": 0.9,
+  "stop_sequences": ["DONE"],
+  "system": [
+    {
+      "type": "text",
+      "text": "You are a helpful coding assistant.",
+      "cache_control": { "type": "ephemeral" }
+    },
+    {
+      "type": "text",
+      "text": "Answer concisely."
+    }
+  ],
+  "thinking": {
+    "type": "enabled",
+    "budget_tokens": 1024
+  },
+  "metadata": {
+    "user_id": "user-123"
+  },
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Look up current weather for a city",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "city": { "type": "string" }
+        },
+        "required": ["city"]
+      }
+    }
+  ],
+  "tool_choice": {
+    "type": "tool",
+    "name": "get_weather"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Check the weather and describe these images.",
+          "cache_control": { "type": "ephemeral" }
+        },
+        {
+          "type": "image",
+          "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+          }
+        },
+        {
+          "type": "image",
+          "source": {
+            "type": "url",
+            "url": "https://example.com/sky.jpg"
+          }
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "I should call get_weather for Hanoi.",
+          "signature": "sig_prev_turn_001"
+        },
+        {
+          "type": "redacted_thinking",
+          "data": "opaque_redacted_bytes"
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_weather_1",
+          "name": "get_weather",
+          "input": { "city": "Hanoi" }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_weather_1",
+          "is_error": true,
+          "content": [
+            { "type": "text", "text": "Timeout from station A." },
+            { "type": "text", "text": "Please retry shortly." }
+          ]
+        },
+        {
+          "type": "text",
+          "text": "Summarize what happened."
+        }
+      ]
+    }
+  ]
+}

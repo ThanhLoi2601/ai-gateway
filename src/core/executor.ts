@@ -1,8 +1,32 @@
+import {
+  estimateAnthropicInputTokens,
+  parseAnthropicMessagesRequest,
+} from '../adapters/inbound/anthropic-messages.js';
+import {
+  buildAnthropicCountTokensUrl,
+  buildAnthropicUrl,
+  mapAnthropicErrorPayload,
+  mapAnthropicHttpError,
+} from '../adapters/upstream/anthropic.js';
+import {
+  MAX_ERROR_BODY_BYTES,
+  createAttemptAbortState,
+  isRecord,
+  normalizeTransportError,
+  readTextCapped,
+} from '../adapters/upstream/http-utils.js';
 import type { UpstreamAdapterRegistry } from '../adapters/upstream/registry.js';
 import type { GatewayConfig, ProviderType } from '../config/schema.js';
 import type { UsageQueue, UsageSource } from '../db/usage-queue.js';
 import type { AuthenticatedVirtualKey } from '../middleware/virtual-key-auth.js';
+import { buildAnthropicErrorPayload } from '../routes/http-errors.js';
 import type { Logger } from '../security/redaction.js';
+import {
+  type AnthropicClientHeaders,
+  AnthropicSseUsageTap,
+  buildAnthropicPassthroughHeaders,
+  extractAnthropicNonStreamUsage,
+} from './anthropic-passthrough.js';
 import type {
   CanonicalRequest,
   CanonicalResponse,
@@ -48,6 +72,80 @@ export interface StreamExecutionResult {
   fallbackCount: number;
   getMetrics: () => StreamExecutionMetrics;
 }
+
+export interface ExecuteAnthropicMessagesParams {
+  requestId: string;
+  requestedModel: string;
+  rawPayload: Record<string, unknown>;
+  stream: boolean;
+  clientHeaders: AnthropicClientHeaders;
+  virtualKey?: AuthenticatedVirtualKey;
+  usageSource?: UsageSource;
+  signal: AbortSignal;
+}
+
+export type AnthropicExecutionResult =
+  | {
+      mode: 'passthrough_json';
+      rawBody: string;
+      contentType: string;
+      providerId: string;
+      resolvedModel: string;
+      credentialLabel: string;
+      fallbackCount: number;
+      latencyMs: number;
+      costUsd: number;
+    }
+  | {
+      mode: 'passthrough_stream';
+      body: ReadableStream<Uint8Array>;
+      providerId: string;
+      resolvedModel: string;
+      credentialLabel: string;
+      fallbackCount: number;
+    }
+  | {
+      mode: 'canonical_json';
+      response: CanonicalResponse;
+      providerId: string;
+      resolvedModel: string;
+      credentialLabel: string;
+      fallbackCount: number;
+      latencyMs: number;
+      costUsd: number;
+    }
+  | {
+      mode: 'canonical_stream';
+      stream: AsyncIterable<CanonicalStreamEvent>;
+      providerId: string;
+      resolvedModel: string;
+      credentialLabel: string;
+      fallbackCount: number;
+      getMetrics: () => StreamExecutionMetrics;
+    };
+
+export interface ExecuteAnthropicCountTokensParams {
+  requestId: string;
+  requestedModel: string;
+  rawPayload: Record<string, unknown>;
+  clientHeaders: AnthropicClientHeaders;
+  virtualKey?: AuthenticatedVirtualKey;
+  signal: AbortSignal;
+}
+
+export type AnthropicCountTokensResult =
+  | {
+      mode: 'upstream';
+      body: Record<string, unknown>;
+      providerId: string;
+      resolvedModel: string;
+    }
+  | {
+      mode: 'heuristic';
+      inputTokens: number;
+      providerId: string;
+      resolvedModel: string;
+    };
 
 export interface GatewayExecutorOptions {
   runtime?: GatewayRuntime;
@@ -601,6 +699,1015 @@ export class GatewayExecutor {
     throw finalError;
   }
 
+  async executeAnthropicMessages(
+    params: ExecuteAnthropicMessagesParams,
+  ): Promise<AnthropicExecutionResult> {
+    const startedAtMs = this.now();
+    const snapshot = this.captureSnapshot();
+    const route = this.resolveRouteByFieldsOrRecord(snapshot.router, {
+      requestId: params.requestId,
+      requestedModel: params.requestedModel,
+      virtualKey: params.virtualKey,
+      usageSource: params.usageSource,
+      isStream: params.stream,
+      startedAtMs,
+    });
+
+    const recordUsage = (input: {
+      providerId: string;
+      resolvedModel: string;
+      credentialLabel: string | null;
+      statusCode: number;
+      errorCode?: string | null;
+      fallbackCount: number;
+      latencyMs: number;
+      ttftMs: number | null;
+      usage?: CanonicalUsage;
+      costUsd?: number;
+    }): void => {
+      if (!params.virtualKey) {
+        return;
+      }
+      this.usageQueue.enqueue({
+        requestId: params.requestId,
+        virtualKeyId: params.virtualKey.id,
+        requestedModel: params.requestedModel,
+        resolvedProvider: input.providerId,
+        resolvedModel: input.resolvedModel,
+        credentialLabel: input.credentialLabel,
+        isStream: params.stream,
+        statusCode: input.statusCode,
+        errorCode: input.errorCode ?? null,
+        fallbackCount: input.fallbackCount,
+        latencyMs: input.latencyMs,
+        ttftMs: input.ttftMs,
+        inputTokens: input.usage?.inputTokens ?? 0,
+        outputTokens: input.usage?.outputTokens ?? 0,
+        cacheReadTokens: input.usage?.cacheReadTokens ?? 0,
+        cacheWriteTokens: input.usage?.cacheWriteTokens ?? 0,
+        costUsd: input.costUsd ?? 0,
+        source: params.usageSource ?? 'api',
+        createdAt: this.now(),
+      });
+    };
+
+    const fetchFn = this.fetchImpl ?? fetch;
+    let parsedCanonical: CanonicalRequest | undefined;
+    let lastError: GatewayError | undefined;
+    let lastProviderId = route.targets[0]?.providerId ?? 'gateway';
+    let lastModel = route.targets[0]?.model ?? params.requestedModel;
+    let lastCredentialLabel: string | null = null;
+
+    for (let targetIndex = 0; targetIndex < route.targets.length; targetIndex += 1) {
+      const target = route.targets[targetIndex];
+      if (!target) {
+        continue;
+      }
+      const providerConfig = snapshot.config.providers[target.providerId];
+      if (!providerConfig) {
+        continue;
+      }
+
+      if (target.providerType === 'anthropic') {
+        const triedLabels = new Set<string>();
+        let serverErrorRetries = 0;
+
+        while (true) {
+          if (params.signal.aborted) {
+            recordUsage({
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: triedLabels.size === 0 ? null : lastCredentialLabel,
+              statusCode: 499,
+              errorCode: 'client_aborted',
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw createClientAbortError(target.providerId, target.model);
+          }
+
+          const credential = snapshot.keyPool.acquireKey(target.providerId, triedLabels);
+          if (!credential) {
+            if (triedLabels.size === 0) {
+              lastProviderId = target.providerId;
+              lastModel = target.model;
+              lastCredentialLabel = null;
+            }
+            if (!lastError) {
+              lastError = new GatewayError({
+                message: `No healthy API keys available for provider "${target.providerId}"`,
+                status: 503,
+                type: 'overloaded_error',
+                code: 'no_available_keys',
+                failureKind: 'no_available_keys',
+                providerId: target.providerId,
+                model: target.model,
+              });
+            }
+            break;
+          }
+
+          triedLabels.add(credential.label);
+          lastProviderId = target.providerId;
+          lastModel = target.model;
+          lastCredentialLabel = credential.label;
+
+          const abortState = createAttemptAbortState(
+            params.signal,
+            snapshot.config.server.connectTimeoutMs,
+            snapshot.config.server.requestTimeoutMs,
+          );
+          let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+          try {
+            const upstreamBody: Record<string, unknown> = {
+              ...params.rawPayload,
+              model: target.model,
+            };
+            const response = await fetchFn(buildAnthropicUrl(providerConfig.baseUrl), {
+              method: 'POST',
+              headers: buildAnthropicPassthroughHeaders(
+                providerConfig,
+                credential.apiKey,
+                params.clientHeaders,
+                params.stream,
+              ),
+              body: JSON.stringify(upstreamBody),
+              signal: abortState.controller.signal,
+            });
+
+            abortState.clearConnectTimer();
+
+            if (!response.ok) {
+              const bodyText = await readTextCapped(response, MAX_ERROR_BODY_BYTES);
+              abortState.cleanup();
+              throw mapAnthropicHttpError({
+                status: response.status,
+                bodyText,
+                retryAfterHeader: response.headers.get('retry-after'),
+                providerId: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+              });
+            }
+
+            if (!params.stream) {
+              const rawBody = await response.text();
+              abortState.cleanup();
+
+              try {
+                JSON.parse(rawBody);
+              } catch (parseErr) {
+                throw new GatewayError({
+                  message: 'Anthropic returned invalid JSON response',
+                  status: 502,
+                  type: 'api_error',
+                  code: 'upstream_invalid_json',
+                  failureKind: 'server_error',
+                  providerId: target.providerId,
+                  model: target.model,
+                  credentialLabel: credential.label,
+                  cause: parseErr,
+                });
+              }
+
+              const latencyMs = this.now() - startedAtMs;
+              const usage = extractAnthropicNonStreamUsage(rawBody);
+              const costUsd = usage
+                ? this.pricing.calculateCost('anthropic', target.model, usage)
+                : 0;
+              snapshot.keyPool.recordSuccess(target.providerId, credential.label);
+              recordUsage({
+                providerId: target.providerId,
+                resolvedModel: target.model,
+                credentialLabel: credential.label,
+                statusCode: 200,
+                fallbackCount: targetIndex,
+                latencyMs,
+                ttftMs: latencyMs,
+                usage,
+                costUsd,
+              });
+
+              return {
+                mode: 'passthrough_json',
+                rawBody,
+                contentType: response.headers.get('content-type') ?? 'application/json',
+                providerId: target.providerId,
+                resolvedModel: target.model,
+                credentialLabel: credential.label,
+                fallbackCount: targetIndex,
+                latencyMs,
+                costUsd,
+              };
+            }
+
+            if (!response.body) {
+              abortState.cleanup();
+              throw new GatewayError({
+                message: 'Anthropic returned an empty streaming response body',
+                status: 502,
+                type: 'api_error',
+                code: 'upstream_empty_body',
+                failureKind: 'server_error',
+                providerId: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+              });
+            }
+
+            reader = response.body.getReader();
+            const firstChunk = await reader.read();
+            if (firstChunk.done) {
+              throw new GatewayError({
+                message: 'Upstream closed stream before emitting any events',
+                status: 502,
+                type: 'api_error',
+                code: 'upstream_empty_stream',
+                failureKind: 'server_error',
+                providerId: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+              });
+            }
+
+            const tap = new AnthropicSseUsageTap();
+            const firstChunkAtMs = this.now();
+            tap.feed(firstChunk.value, firstChunkAtMs);
+
+            if (tap.sawError && !tap.sawMessageStart && !tap.sawContent) {
+              throw mapAnthropicErrorPayload(
+                tap.errorPayload ?? {},
+                target.providerId,
+                target.model,
+                credential.label,
+              );
+            }
+
+            // First-byte boundary crossed: NEVER retry or fallback past this point.
+            const committedReader = reader;
+            const committedAbortState = abortState;
+            const committedKeyPool = snapshot.keyPool;
+            const committedProviderId = target.providerId;
+            const committedModel = target.model;
+            const committedLabel = credential.label;
+            const committedFallbackCount = targetIndex;
+            const getNow = this.now;
+            const updateKeyPoolWithError = (
+              pool: KeyPool,
+              provId: string,
+              label: string,
+              err: GatewayError,
+              kind: string,
+            ): void => {
+              this.updateKeyPoolOnError(pool, provId, label, err, kind);
+            };
+            const encoder = new TextEncoder();
+
+            let firstChunkEmitted = false;
+            let completedCleanly = false;
+            let statusCode = 200;
+            let errorCode: string | null = null;
+            let finalized = false;
+            let controllerClosed = false;
+
+            const finalize = async (): Promise<void> => {
+              if (finalized) {
+                return;
+              }
+              finalized = true;
+              params.signal.removeEventListener('abort', onClientAbort);
+              committedAbortState.cleanup();
+              tap.finish(this.now());
+
+              try {
+                await committedReader.cancel();
+              } catch {
+                // Ignore cancel errors during teardown.
+              }
+              try {
+                committedReader.releaseLock();
+              } catch {
+                // Ignore already released lock.
+              }
+
+              if (tap.sawError && errorCode === null) {
+                statusCode = 502;
+                errorCode = 'upstream_stream_error';
+              }
+              if (completedCleanly && !params.signal.aborted && errorCode === null) {
+                committedKeyPool.recordSuccess(committedProviderId, committedLabel);
+              }
+              if ((!completedCleanly || params.signal.aborted) && errorCode === null) {
+                statusCode = 499;
+                errorCode = 'client_aborted';
+              }
+
+              const latencyMs = this.now() - startedAtMs;
+              const ttftMs = (tap.firstTokenAtMs ?? firstChunkAtMs) - startedAtMs;
+              const costUsd = tap.usage
+                ? this.pricing.calculateCost('anthropic', committedModel, tap.usage)
+                : 0;
+
+              recordUsage({
+                providerId: committedProviderId,
+                resolvedModel: committedModel,
+                credentialLabel: committedLabel,
+                statusCode,
+                errorCode,
+                fallbackCount: committedFallbackCount,
+                latencyMs,
+                ttftMs,
+                usage: tap.usage,
+                costUsd,
+              });
+            };
+
+            const onClientAbort = (): void => {
+              if (!completedCleanly && errorCode === null) {
+                statusCode = 499;
+                errorCode = 'client_aborted';
+              }
+              void finalize();
+            };
+
+            params.signal.addEventListener('abort', onClientAbort, { once: true });
+            if (params.signal.aborted) {
+              onClientAbort();
+            }
+
+            const body = new ReadableStream<Uint8Array>({
+              async pull(controller) {
+                if (controllerClosed || finalized) {
+                  if (!controllerClosed) {
+                    controllerClosed = true;
+                    controller.close();
+                  }
+                  return;
+                }
+                if (params.signal.aborted) {
+                  controllerClosed = true;
+                  await finalize();
+                  controller.close();
+                  return;
+                }
+
+                if (!firstChunkEmitted) {
+                  firstChunkEmitted = true;
+                  controller.enqueue(firstChunk.value);
+                  return;
+                }
+
+                try {
+                  const step = await committedReader.read();
+                  if (params.signal.aborted) {
+                    controllerClosed = true;
+                    await finalize();
+                    controller.close();
+                    return;
+                  }
+                  if (step.done) {
+                    completedCleanly = true;
+                    controllerClosed = true;
+                    await finalize();
+                    controller.close();
+                    return;
+                  }
+                  tap.feed(step.value, getNow());
+                  controller.enqueue(step.value);
+                } catch (streamError) {
+                  if (controllerClosed) {
+                    return;
+                  }
+                  controllerClosed = true;
+                  if (isClientAbortError(streamError, params.signal)) {
+                    statusCode = 499;
+                    errorCode = 'client_aborted';
+                    await finalize();
+                    controller.close();
+                    return;
+                  }
+
+                  const normalized = normalizeTransportError(
+                    streamError,
+                    params.signal,
+                    committedAbortState.didTimeout(),
+                    committedProviderId,
+                    committedModel,
+                    committedLabel,
+                  );
+                  statusCode = normalized.status;
+                  errorCode = normalized.code;
+                  const errDecision = classifyRetryability(normalized, params.signal);
+                  updateKeyPoolWithError(
+                    committedKeyPool,
+                    committedProviderId,
+                    committedLabel,
+                    normalized,
+                    errDecision.failureKind,
+                  );
+                  await finalize();
+                  const errFrame = `event: error\ndata: ${JSON.stringify(
+                    buildAnthropicErrorPayload(normalized.status, {
+                      message: normalized.message,
+                      type: normalized.type,
+                      code: normalized.code,
+                    }),
+                  )}\n\n`;
+                  controller.enqueue(encoder.encode(errFrame));
+                  controller.close();
+                }
+              },
+              async cancel() {
+                controllerClosed = true;
+                if (!completedCleanly && errorCode === null) {
+                  statusCode = 499;
+                  errorCode = 'client_aborted';
+                }
+                await finalize();
+              },
+            });
+
+            return {
+              mode: 'passthrough_stream',
+              body,
+              providerId: committedProviderId,
+              resolvedModel: committedModel,
+              credentialLabel: committedLabel,
+              fallbackCount: committedFallbackCount,
+            };
+          } catch (error) {
+            if (reader) {
+              try {
+                await reader.cancel();
+              } catch {
+                // Ignore cancel errors during pre-first-byte retry.
+              }
+              try {
+                reader.releaseLock();
+              } catch {
+                // Ignore already released lock.
+              }
+            }
+            abortState.cleanup();
+
+            const normalized = normalizeTransportError(
+              error,
+              params.signal,
+              abortState.didTimeout(),
+              target.providerId,
+              target.model,
+              credential.label,
+            );
+            const decision = classifyRetryability(normalized, params.signal);
+            if (decision.failureKind === 'client_abort') {
+              recordUsage({
+                providerId: target.providerId,
+                resolvedModel: target.model,
+                credentialLabel: credential.label,
+                statusCode: 499,
+                errorCode: 'client_aborted',
+                fallbackCount: targetIndex,
+                latencyMs: this.now() - startedAtMs,
+                ttftMs: null,
+              });
+              throw createClientAbortError(target.providerId, target.model);
+            }
+
+            lastError = normalized;
+            this.updateKeyPoolOnError(
+              snapshot.keyPool,
+              target.providerId,
+              credential.label,
+              normalized,
+              decision.failureKind,
+            );
+
+            if (!decision.retryable) {
+              recordUsage({
+                providerId: target.providerId,
+                resolvedModel: target.model,
+                credentialLabel: credential.label,
+                statusCode: normalized.status,
+                errorCode: normalized.code,
+                fallbackCount: targetIndex,
+                latencyMs: this.now() - startedAtMs,
+                ttftMs: null,
+              });
+              throw normalized;
+            }
+
+            this.logger.warn('upstream_anthropic_passthrough_failed_retrying', {
+              requestId: params.requestId,
+              providerId: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              failureKind: decision.failureKind,
+              statusCode: normalized.upstreamStatus ?? normalized.status,
+              fallbackCount: targetIndex,
+            });
+
+            if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
+              if (serverErrorRetries >= decision.maxSameProviderRetries) {
+                break;
+              }
+              serverErrorRetries += 1;
+            }
+          }
+        }
+        continue;
+      }
+
+      // Branch 2: Cross-provider translation via Canonical IR
+      if (!parsedCanonical) {
+        try {
+          parsedCanonical = parseAnthropicMessagesRequest(
+            params.rawPayload,
+            params.requestId,
+          ).canonicalRequest;
+        } catch (parseError) {
+          const gatewayError =
+            parseError instanceof GatewayError
+              ? parseError
+              : normalizeUnexpectedError(parseError, target.providerId, target.model);
+          recordUsage({
+            providerId: target.providerId,
+            resolvedModel: target.model,
+            credentialLabel: null,
+            statusCode: gatewayError.status,
+            errorCode: gatewayError.code,
+            fallbackCount: targetIndex,
+            latencyMs: this.now() - startedAtMs,
+            ttftMs: null,
+          });
+          throw gatewayError;
+        }
+      }
+
+      const executeParams: ExecuteParams = {
+        canonicalRequest: parsedCanonical,
+        requestedModel: params.requestedModel,
+        virtualKey: params.virtualKey,
+        usageSource: params.usageSource,
+        signal: params.signal,
+      };
+
+      const adapter = this.getAdapterOrRecord(
+        target.providerType,
+        target.providerId,
+        target.model,
+        executeParams,
+        params.stream,
+        startedAtMs,
+        targetIndex,
+      );
+
+      const triedLabels = new Set<string>();
+      let serverErrorRetries = 0;
+
+      while (true) {
+        if (params.signal.aborted) {
+          recordUsage({
+            providerId: target.providerId,
+            resolvedModel: target.model,
+            credentialLabel: triedLabels.size === 0 ? null : lastCredentialLabel,
+            statusCode: 499,
+            errorCode: 'client_aborted',
+            fallbackCount: targetIndex,
+            latencyMs: this.now() - startedAtMs,
+            ttftMs: null,
+          });
+          throw createClientAbortError(target.providerId, target.model);
+        }
+
+        const credential = snapshot.keyPool.acquireKey(target.providerId, triedLabels);
+        if (!credential) {
+          if (triedLabels.size === 0) {
+            lastProviderId = target.providerId;
+            lastModel = target.model;
+            lastCredentialLabel = null;
+          }
+          if (!lastError) {
+            lastError = new GatewayError({
+              message: `No healthy API keys available for provider "${target.providerId}"`,
+              status: 503,
+              type: 'overloaded_error',
+              code: 'no_available_keys',
+              failureKind: 'no_available_keys',
+              providerId: target.providerId,
+              model: target.model,
+            });
+          }
+          break;
+        }
+
+        triedLabels.add(credential.label);
+        lastProviderId = target.providerId;
+        lastModel = target.model;
+        lastCredentialLabel = credential.label;
+
+        const targetRequest: CanonicalRequest = {
+          ...parsedCanonical,
+          model: target.model,
+          stream: params.stream,
+        };
+
+        if (!params.stream) {
+          try {
+            const response = await adapter.invoke(targetRequest, {
+              providerId: target.providerId,
+              providerConfig,
+              credential,
+              serverConfig: snapshot.config.server,
+              signal: params.signal,
+              fetchImpl: this.fetchImpl,
+            });
+
+            const latencyMs = this.now() - startedAtMs;
+            snapshot.keyPool.recordSuccess(target.providerId, credential.label);
+            const costUsd = this.pricing.calculateCost(
+              target.providerType,
+              target.model,
+              response.usage,
+            );
+            recordUsage({
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              statusCode: 200,
+              fallbackCount: targetIndex,
+              latencyMs,
+              ttftMs: latencyMs,
+              usage: response.usage,
+              costUsd,
+            });
+
+            return {
+              mode: 'canonical_json',
+              response,
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              fallbackCount: targetIndex,
+              latencyMs,
+              costUsd,
+            };
+          } catch (error) {
+            const decision = classifyRetryability(error, params.signal);
+            if (decision.failureKind === 'client_abort') {
+              recordUsage({
+                providerId: target.providerId,
+                resolvedModel: target.model,
+                credentialLabel: credential.label,
+                statusCode: 499,
+                errorCode: 'client_aborted',
+                fallbackCount: targetIndex,
+                latencyMs: this.now() - startedAtMs,
+                ttftMs: null,
+              });
+              throw createClientAbortError(target.providerId, target.model);
+            }
+
+            const gatewayError = normalizeUnexpectedError(error, target.providerId, target.model);
+            lastError = gatewayError;
+            this.updateKeyPoolOnError(
+              snapshot.keyPool,
+              target.providerId,
+              credential.label,
+              gatewayError,
+              decision.failureKind,
+            );
+
+            if (!decision.retryable) {
+              recordUsage({
+                providerId: target.providerId,
+                resolvedModel: target.model,
+                credentialLabel: credential.label,
+                statusCode: gatewayError.status,
+                errorCode: gatewayError.code,
+                fallbackCount: targetIndex,
+                latencyMs: this.now() - startedAtMs,
+                ttftMs: null,
+              });
+              throw gatewayError;
+            }
+
+            if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
+              if (serverErrorRetries >= decision.maxSameProviderRetries) {
+                break;
+              }
+              serverErrorRetries += 1;
+            }
+          }
+          continue;
+        }
+
+        // Branch 2 streaming
+        let iterator: AsyncIterator<CanonicalStreamEvent> | undefined;
+        let firstEvent: CanonicalStreamEvent;
+
+        try {
+          const rawStream = await adapter.invokeStream(targetRequest, {
+            providerId: target.providerId,
+            providerConfig,
+            credential,
+            serverConfig: snapshot.config.server,
+            signal: params.signal,
+            fetchImpl: this.fetchImpl,
+          });
+
+          iterator = rawStream[Symbol.asyncIterator]();
+          const first = await iterator.next();
+
+          if (first.done) {
+            throw new GatewayError({
+              message: 'Upstream closed stream before emitting any events',
+              status: 502,
+              type: 'api_error',
+              code: 'upstream_empty_stream',
+              failureKind: 'server_error',
+              providerId: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+            });
+          }
+
+          if (first.value.type === 'error') {
+            throw new GatewayError({
+              message: first.value.message,
+              status: 502,
+              type: 'api_error',
+              code: first.value.code,
+              failureKind: 'server_error',
+              providerId: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+            });
+          }
+
+          firstEvent = first.value;
+        } catch (error) {
+          if (iterator) {
+            try {
+              await iterator.return?.();
+            } catch {
+              // Ignore teardown errors during pre-first-byte retry.
+            }
+          }
+
+          const decision = classifyRetryability(error, params.signal);
+          if (decision.failureKind === 'client_abort') {
+            recordUsage({
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              statusCode: 499,
+              errorCode: 'client_aborted',
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw createClientAbortError(target.providerId, target.model);
+          }
+
+          const gatewayError = normalizeUnexpectedError(error, target.providerId, target.model);
+          lastError = gatewayError;
+          this.updateKeyPoolOnError(
+            snapshot.keyPool,
+            target.providerId,
+            credential.label,
+            gatewayError,
+            decision.failureKind,
+          );
+
+          if (!decision.retryable) {
+            recordUsage({
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              statusCode: gatewayError.status,
+              errorCode: gatewayError.code,
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw gatewayError;
+          }
+
+          if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
+            if (serverErrorRetries >= decision.maxSameProviderRetries) {
+              break;
+            }
+            serverErrorRetries += 1;
+          }
+          continue;
+        }
+
+        const wrapped = this.wrapCommittedStream({
+          keyPool: snapshot.keyPool,
+          iterator,
+          firstEvent,
+          firstEventAtMs: this.now(),
+          startedAtMs,
+          providerId: target.providerId,
+          providerType: target.providerType,
+          resolvedModel: target.model,
+          credentialLabel: credential.label,
+          fallbackCount: targetIndex,
+          params: executeParams,
+        });
+
+        return {
+          mode: 'canonical_stream',
+          stream: wrapped.stream,
+          providerId: target.providerId,
+          resolvedModel: target.model,
+          credentialLabel: credential.label,
+          fallbackCount: targetIndex,
+          getMetrics: wrapped.getMetrics,
+        };
+      }
+    }
+
+    const finalError = this.buildExhaustedError(lastError, route.targets.length);
+    recordUsage({
+      providerId: lastProviderId,
+      resolvedModel: lastModel,
+      credentialLabel: lastCredentialLabel,
+      statusCode: finalError.status,
+      errorCode: finalError.code,
+      fallbackCount: Math.max(0, route.targets.length - 1),
+      latencyMs: this.now() - startedAtMs,
+      ttftMs: null,
+    });
+    throw finalError;
+  }
+
+  async executeAnthropicCountTokens(
+    params: ExecuteAnthropicCountTokensParams,
+  ): Promise<AnthropicCountTokensResult> {
+    const snapshot = this.captureSnapshot();
+    const route = snapshot.router.resolveRoute(params.requestedModel, params.virtualKey);
+    const target = route.targets[0];
+    if (!target) {
+      throw new GatewayError({
+        message: 'No upstream targets available for requested model',
+        status: 503,
+        type: 'overloaded_error',
+        code: 'no_available_keys',
+        failureKind: 'no_available_keys',
+      });
+    }
+
+    if (target.providerType !== 'anthropic') {
+      return {
+        mode: 'heuristic',
+        inputTokens: estimateAnthropicInputTokens(params.rawPayload),
+        providerId: target.providerId,
+        resolvedModel: target.model,
+      };
+    }
+
+    const providerConfig = snapshot.config.providers[target.providerId];
+    if (!providerConfig) {
+      throw new GatewayError({
+        message: `Provider "${target.providerId}" is not configured`,
+        status: 503,
+        type: 'overloaded_error',
+        code: 'no_available_keys',
+        failureKind: 'no_available_keys',
+      });
+    }
+
+    const fetchFn = this.fetchImpl ?? fetch;
+    const triedLabels = new Set<string>();
+    let serverErrorRetries = 0;
+    let lastError: GatewayError | undefined;
+
+    while (true) {
+      if (params.signal.aborted) {
+        throw createClientAbortError(target.providerId, target.model);
+      }
+
+      const credential = snapshot.keyPool.acquireKey(target.providerId, triedLabels);
+      if (!credential) {
+        throw this.buildExhaustedError(lastError, 1);
+      }
+      triedLabels.add(credential.label);
+
+      const abortState = createAttemptAbortState(
+        params.signal,
+        snapshot.config.server.connectTimeoutMs,
+        snapshot.config.server.requestTimeoutMs,
+      );
+
+      try {
+        const response = await fetchFn(buildAnthropicCountTokensUrl(providerConfig.baseUrl), {
+          method: 'POST',
+          headers: buildAnthropicPassthroughHeaders(
+            providerConfig,
+            credential.apiKey,
+            params.clientHeaders,
+            false,
+          ),
+          body: JSON.stringify({
+            ...params.rawPayload,
+            model: target.model,
+          }),
+          signal: abortState.controller.signal,
+        });
+
+        abortState.clearConnectTimer();
+
+        if (!response.ok) {
+          const bodyText = await readTextCapped(response, MAX_ERROR_BODY_BYTES);
+          throw mapAnthropicHttpError({
+            status: response.status,
+            bodyText,
+            retryAfterHeader: response.headers.get('retry-after'),
+            providerId: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+          });
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = await response.json();
+        } catch (parseErr) {
+          throw new GatewayError({
+            message: 'Anthropic count_tokens returned invalid JSON response',
+            status: 502,
+            type: 'api_error',
+            code: 'upstream_invalid_json',
+            failureKind: 'server_error',
+            providerId: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            cause: parseErr,
+          });
+        }
+
+        if (!isRecord(parsed)) {
+          throw new GatewayError({
+            message: 'Anthropic count_tokens returned malformed JSON response',
+            status: 502,
+            type: 'api_error',
+            code: 'upstream_invalid_response',
+            failureKind: 'server_error',
+            providerId: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+          });
+        }
+
+        snapshot.keyPool.recordSuccess(target.providerId, credential.label);
+        return {
+          mode: 'upstream',
+          body: parsed,
+          providerId: target.providerId,
+          resolvedModel: target.model,
+        };
+      } catch (error) {
+        const normalized = normalizeTransportError(
+          error,
+          params.signal,
+          abortState.didTimeout(),
+          target.providerId,
+          target.model,
+          credential.label,
+        );
+        const decision = classifyRetryability(normalized, params.signal);
+        if (decision.failureKind === 'client_abort') {
+          throw createClientAbortError(target.providerId, target.model);
+        }
+
+        lastError = normalized;
+        this.updateKeyPoolOnError(
+          snapshot.keyPool,
+          target.providerId,
+          credential.label,
+          normalized,
+          decision.failureKind,
+        );
+
+        if (!decision.retryable) {
+          throw normalized;
+        }
+
+        if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
+          if (serverErrorRetries >= decision.maxSameProviderRetries) {
+            throw this.buildExhaustedError(lastError, 1);
+          }
+          serverErrorRetries += 1;
+        }
+      } finally {
+        abortState.cleanup();
+      }
+    }
+  }
+
   private wrapCommittedStream(args: {
     keyPool: KeyPool;
     iterator: AsyncIterator<CanonicalStreamEvent>;
@@ -820,25 +1927,57 @@ export class GatewayExecutor {
     isStream: boolean,
     startedAtMs: number,
   ) {
+    return this.resolveRouteByFieldsOrRecord(router, {
+      requestId: params.canonicalRequest.requestId,
+      requestedModel: params.requestedModel,
+      virtualKey: params.virtualKey,
+      usageSource: params.usageSource,
+      isStream,
+      startedAtMs,
+    });
+  }
+
+  private resolveRouteByFieldsOrRecord(
+    router: GatewayRouter,
+    fields: {
+      requestId: string;
+      requestedModel: string;
+      virtualKey?: AuthenticatedVirtualKey;
+      usageSource?: UsageSource;
+      isStream: boolean;
+      startedAtMs: number;
+    },
+  ) {
     try {
-      return router.resolveRoute(params.requestedModel, params.virtualKey);
+      return router.resolveRoute(fields.requestedModel, fields.virtualKey);
     } catch (error) {
       const gatewayError =
         error instanceof GatewayError
           ? error
-          : normalizeUnexpectedError(error, 'gateway', params.requestedModel);
-      this.recordUsageSafe({
-        params,
-        providerId: 'gateway',
-        resolvedModel: params.requestedModel,
-        credentialLabel: null,
-        isStream,
-        statusCode: gatewayError.status,
-        errorCode: gatewayError.code,
-        fallbackCount: 0,
-        latencyMs: this.now() - startedAtMs,
-        ttftMs: null,
-      });
+          : normalizeUnexpectedError(error, 'gateway', fields.requestedModel);
+      if (fields.virtualKey) {
+        this.usageQueue.enqueue({
+          requestId: fields.requestId,
+          virtualKeyId: fields.virtualKey.id,
+          requestedModel: fields.requestedModel,
+          resolvedProvider: 'gateway',
+          resolvedModel: fields.requestedModel,
+          credentialLabel: null,
+          isStream: fields.isStream,
+          statusCode: gatewayError.status,
+          errorCode: gatewayError.code,
+          fallbackCount: 0,
+          latencyMs: this.now() - fields.startedAtMs,
+          ttftMs: null,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          costUsd: 0,
+          source: fields.usageSource ?? 'api',
+          createdAt: this.now(),
+        });
+      }
       throw gatewayError;
     }
   }
@@ -962,6 +2101,7 @@ export class GatewayExecutor {
       cacheWriteTokens: input.usage?.cacheWriteTokens ?? 0,
       costUsd: input.costUsd ?? 0,
       source: input.params.usageSource ?? 'api',
+      createdAt: this.now(),
     });
   }
 }

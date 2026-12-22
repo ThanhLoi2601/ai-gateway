@@ -30,7 +30,7 @@ describe('admin session auth, HMAC cookie, rate limit & CSRF protection', () => 
   const tempDirs: string[] = [];
   const openConns: DatabaseConnection[] = [];
 
-  function setup(options?: { cookieSecure?: boolean; now?: () => number }) {
+  function setup(options?: { cookieSecure?: boolean; trustProxy?: boolean; now?: () => number }) {
     const dir = mkdtempSync(path.join(tmpdir(), 'ai-gateway-admin-auth-test-'));
     tempDirs.push(dir);
     const conn = createDatabase(path.join(dir, 'gateway.sqlite'));
@@ -53,6 +53,7 @@ describe('admin session auth, HMAC cookie, rate limit & CSRF protection', () => 
           CONFIG_PATH: path.join(dir, 'missing.yaml'),
           ADMIN_MASTER_KEY: ADMIN_KEY,
           COOKIE_SECURE: options?.cookieSecure,
+          TRUST_PROXY: options?.trustProxy,
           ENCRYPTION_MASTER_KEY: undefined,
         },
         gateway: createDefaultGatewayConfig(),
@@ -181,7 +182,7 @@ describe('admin session auth, HMAC cookie, rate limit & CSRF protection', () => 
 
   it('rate-limits failed logins to 10 attempts per 5 minutes per IP with 429 Retry-After', async () => {
     let nowMs = 2_000_000;
-    const { app } = setup({ now: () => nowMs });
+    const { app } = setup({ trustProxy: true, now: () => nowMs });
 
     for (let i = 0; i < 10; i += 1) {
       const res = await app.request('/admin/auth/login', {

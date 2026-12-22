@@ -1,6 +1,28 @@
 import { z } from 'zod';
 import { parseEncryptionKey } from '../security/crypto.js';
 
+function parseOptionalBooleanEnv(v: unknown): unknown {
+  if (v === undefined || v === null) {
+    return undefined;
+  }
+  if (typeof v === 'boolean') {
+    return v;
+  }
+  if (typeof v === 'string') {
+    const trimmed = v.trim().toLowerCase();
+    if (trimmed === '') {
+      return undefined;
+    }
+    if (trimmed === 'true' || trimmed === '1') {
+      return true;
+    }
+    if (trimmed === 'false' || trimmed === '0') {
+      return false;
+    }
+  }
+  return v;
+}
+
 export const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(8787),
   HOST: z.string().min(1).default('0.0.0.0'),
@@ -14,27 +36,8 @@ export const envSchema = z.object({
     return trimmed === '' ? undefined : trimmed;
   }, z.string().min(1).default('./config/gateway.yaml')),
   ADMIN_MASTER_KEY: z.string().trim().min(32, 'ADMIN_MASTER_KEY must be at least 32 characters'),
-  COOKIE_SECURE: z.preprocess((v) => {
-    if (v === undefined || v === null) {
-      return undefined;
-    }
-    if (typeof v === 'boolean') {
-      return v;
-    }
-    if (typeof v === 'string') {
-      const trimmed = v.trim().toLowerCase();
-      if (trimmed === '') {
-        return undefined;
-      }
-      if (trimmed === 'true' || trimmed === '1') {
-        return true;
-      }
-      if (trimmed === 'false' || trimmed === '0') {
-        return false;
-      }
-    }
-    return v;
-  }, z.boolean().optional()),
+  COOKIE_SECURE: z.preprocess(parseOptionalBooleanEnv, z.boolean().optional()),
+  TRUST_PROXY: z.preprocess(parseOptionalBooleanEnv, z.boolean().optional()),
   ENCRYPTION_MASTER_KEY: z.preprocess(
     (v) => {
       if (typeof v !== 'string') {

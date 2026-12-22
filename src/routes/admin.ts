@@ -19,7 +19,12 @@ import {
 import type { GatewayExecutor } from '../core/executor.js';
 import type { CredentialHealthSnapshot, KeyPool } from '../core/key-pool.js';
 import { PROVIDER_PRESETS } from '../core/presets.js';
-import type { ConfigSource, EffectiveProviderConfig, GatewayRuntime } from '../core/runtime.js';
+import type {
+  ConfigSource,
+  EffectiveProviderConfig,
+  GatewayRuntime,
+  RuntimeSnapshot,
+} from '../core/runtime.js';
 import type { AppDatabase } from '../db/client.js';
 import { modelAliases, providerCredentials, providers } from '../db/schema.js';
 import type { UsageSource } from '../db/usage-queue.js';
@@ -94,6 +99,7 @@ export interface AdminRoutesOptions {
   db: AppDatabase;
   adminMasterKey: string;
   cookieSecure?: boolean;
+  trustProxy?: boolean;
   rateLimiter?: LoginRateLimiter;
   now?: () => number;
   runtime?: GatewayRuntime;
@@ -201,7 +207,7 @@ function buildHealthFields(
   if (!isActive || !health) {
     return {
       healthy: false,
-      status: isActive ? 'healthy' : 'disabled',
+      status: 'disabled',
       cooldownUntil: null,
       circuitOpenUntil: null,
       consecutiveErrors: 0,
@@ -220,6 +226,15 @@ function buildHealthFields(
     lastErrorCode: health.lastErrorCode,
     lastErrorAt: health.lastErrorAt,
   };
+}
+
+function getReferencedAliases(snapshot: RuntimeSnapshot, providerId: string): string[] {
+  return Array.from(snapshot.allAliases.values())
+    .filter(
+      (alias) => alias.isActive && alias.targets.some((target) => target.provider === providerId),
+    )
+    .map((alias) => alias.alias)
+    .sort();
 }
 
 function serializeProvider(
@@ -333,6 +348,7 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
     createAdminAuthRoutes({
       adminMasterKey: options.adminMasterKey,
       cookieSecure: options.cookieSecure,
+      trustProxy: options.trustProxy,
       rateLimiter: options.rateLimiter,
       now,
     }),
@@ -663,7 +679,10 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
       });
     }
 
-    return c.json(serializeProvider(created, snapshot.keyPool, []), 201);
+    return c.json(
+      serializeProvider(created, snapshot.keyPool, getReferencedAliases(snapshot, parsed.data.id)),
+      201,
+    );
   });
 
   admin.patch('/providers/:id', async (c) => {
@@ -778,10 +797,7 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
       });
     }
 
-    const dependentAliases = Array.from(snapshot.allAliases.values())
-      .filter((a) => a.isActive && a.targets.some((t) => t.provider === id))
-      .map((a) => a.alias)
-      .sort();
+    const dependentAliases = getReferencedAliases(snapshot, id);
 
     return c.json(serializeProvider(updated, snapshot.keyPool, dependentAliases), 200);
   });
@@ -841,7 +857,12 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
       }
     }
 
-    options.db.delete(providers).where(eq(providers.id, id)).run();
+    options.db.transaction((tx) => {
+      tx.delete(providers).where(eq(providers.id, id)).run();
+      if (!hasYamlFallback) {
+        tx.delete(providerCredentials).where(eq(providerCredentials.providerId, id)).run();
+      }
+    });
     runtime.reloadFromDb();
 
     return c.json({ id, deleted: true, restoredFromYaml: hasYamlFallback }, 200);
@@ -1117,12 +1138,24 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
         code: 'encryption_key_not_configured',
       });
     }
-    if (patch.isActive === true && existing.isActive !== 1 && !encryptionMasterKey) {
-      return sendErrorResponse(c, 400, {
-        message: 'ENCRYPTION_MASTER_KEY must be configured before activating stored credentials',
-        type: 'invalid_request_error',
-        code: 'encryption_key_not_configured',
-      });
+    if (patch.isActive === true && existing.isActive !== 1 && patch.apiKey === undefined) {
+      if (!encryptionMasterKey) {
+        return sendErrorResponse(c, 400, {
+          message: 'ENCRYPTION_MASTER_KEY must be configured before activating stored credentials',
+          type: 'invalid_request_error',
+          code: 'encryption_key_not_configured',
+        });
+      }
+      try {
+        decryptSecret(existing.encryptedSecret, encryptionMasterKey);
+      } catch {
+        return sendErrorResponse(c, 500, {
+          message:
+            'Failed to decrypt stored credential — check ENCRYPTION_MASTER_KEY or rotate apiKey',
+          type: 'api_error',
+          code: 'credential_decrypt_failed',
+        });
+      }
     }
 
     const ts = now();

@@ -41,13 +41,18 @@ export function buildAnthropicPassthroughHeaders(
   return mergeHeaders(providerConfig.defaultHeaders, requiredHeaders);
 }
 
+export function extractAnthropicNonStreamUsageFromParsed(
+  parsed: unknown,
+): CanonicalUsage | undefined {
+  if (!isRecord(parsed)) {
+    return undefined;
+  }
+  return parseAnthropicUsageFields(parsed.usage);
+}
+
 export function extractAnthropicNonStreamUsage(rawText: string): CanonicalUsage | undefined {
   try {
-    const parsed: unknown = JSON.parse(rawText);
-    if (!isRecord(parsed)) {
-      return undefined;
-    }
-    return parseAnthropicUsageFields(parsed.usage);
+    return extractAnthropicNonStreamUsageFromParsed(JSON.parse(rawText));
   } catch {
     return undefined;
   }

@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { serveStatic } from '@hono/node-server/serve-static';
 import type Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import {
@@ -26,6 +31,10 @@ import type { LoginRateLimiter } from './security/admin-session.js';
 import { type Logger, createLogger } from './security/redaction.js';
 
 const REQUEST_ID_REGEX = /^[A-Za-z0-9._-]{1,128}$/;
+const DEFAULT_WEB_DIST_DIR = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../web/dist',
+);
 
 export interface CreateAppOptions {
   db: AppDatabase;
@@ -41,6 +50,7 @@ export interface CreateAppOptions {
   fetchImpl?: typeof fetch;
   rateLimiter?: LoginRateLimiter;
   credentialTestTimeoutMs?: number;
+  webDistDir?: string;
   now?: () => number;
 }
 
@@ -134,6 +144,49 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       credentialTestTimeoutMs: options.credentialTestTimeoutMs,
     }),
   );
+
+  app.get('/', (c) => c.redirect('/ui/', 302));
+  app.get('/ui', (c) => c.redirect('/ui/', 302));
+
+  const webDistDir = path.resolve(options.webDistDir ?? DEFAULT_WEB_DIST_DIR);
+  const indexHtmlPath = path.join(webDistDir, 'index.html');
+  if (existsSync(indexHtmlPath)) {
+    const relativeRoot = path.relative(process.cwd(), webDistDir);
+    const staticRoot =
+      relativeRoot.length === 0 ? '.' : path.isAbsolute(relativeRoot) ? webDistDir : relativeRoot;
+
+    app.use(
+      '/ui/*',
+      serveStatic({
+        root: staticRoot,
+        rewriteRequestPath: (requestPath) => requestPath.replace(/^\/ui/, '') || '/',
+        onFound: (foundPath, c) => {
+          if (foundPath.endsWith('index.html')) {
+            c.header('Cache-Control', 'no-cache');
+          }
+        },
+      }),
+    );
+
+    app.get('/ui/*', async (c) => {
+      let decodedPath = c.req.path;
+      try {
+        decodedPath = decodeURIComponent(c.req.path);
+      } catch {
+        // Keep raw path for traversal check below.
+      }
+      if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(decodedPath)) {
+        return sendErrorResponse(c, 400, {
+          message: 'Invalid path',
+          type: 'invalid_request_error',
+          code: 'invalid_path',
+        });
+      }
+      const html = await readFile(indexHtmlPath, 'utf-8');
+      c.header('Cache-Control', 'no-cache');
+      return c.html(html, 200);
+    });
+  }
 
   app.notFound((c) => {
     if (isAnthropicMessagesPath(c.req.path)) {

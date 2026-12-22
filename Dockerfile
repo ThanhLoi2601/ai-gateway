@@ -1,5 +1,21 @@
-# Stage 1: Build TypeScript & prepare production dependencies
-FROM node:22-slim AS builder
+# Stage 1: Build the React Web UI Dashboard (web/dist)
+FROM node:22-slim AS web-builder
+
+WORKDIR /app
+
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+RUN corepack enable && corepack prepare pnpm@10.11.0 --activate
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY web/package.json ./web/package.json
+RUN pnpm install --frozen-lockfile --filter web...
+
+COPY web ./web
+RUN pnpm --filter web build
+
+# Stage 2: Build TypeScript server & prune production dependencies
+FROM node:22-slim AS server-builder
 
 WORKDIR /app
 
@@ -12,17 +28,18 @@ ENV PNPM_HOME="/pnpm"
 ENV PATH="$PNPM_HOME:$PATH"
 RUN corepack enable && corepack prepare pnpm@10.11.0 --activate
 
-COPY package.json pnpm-lock.yaml ./
-RUN pnpm install --frozen-lockfile
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY web/package.json ./web/package.json
+RUN pnpm install --frozen-lockfile --filter unified-ai-provider
 
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 COPY drizzle ./drizzle
 
-RUN pnpm build && pnpm prune --prod
+RUN pnpm run build:server && pnpm prune --prod
 
-# Stage 2: Minimal non-root Node.js 22 LTS runtime
-FROM node:22-slim AS runtime
+# Stage 3: Minimal non-root Node.js 22 LTS runtime (server + Web UI)
+FROM node:22-slim AS runner
 
 WORKDIR /app
 
@@ -32,12 +49,13 @@ ENV HOST=0.0.0.0
 ENV DATABASE_PATH=/app/data/gateway.sqlite
 ENV CONFIG_PATH=/app/config/gateway.yaml
 
-RUN mkdir -p /app/data /app/config && chown -R node:node /app
+RUN mkdir -p /app/data /app/config /app/web && chown -R node:node /app
 
-COPY --from=builder --chown=node:node /app/package.json ./package.json
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
-COPY --from=builder --chown=node:node /app/dist ./dist
-COPY --from=builder --chown=node:node /app/drizzle ./drizzle
+COPY --from=server-builder --chown=node:node /app/package.json ./package.json
+COPY --from=server-builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=server-builder --chown=node:node /app/dist ./dist
+COPY --from=server-builder --chown=node:node /app/drizzle ./drizzle
+COPY --from=web-builder --chown=node:node /app/web/dist ./web/dist
 
 USER node
 

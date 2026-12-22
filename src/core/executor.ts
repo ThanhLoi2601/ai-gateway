@@ -25,7 +25,7 @@ import {
   type AnthropicClientHeaders,
   AnthropicSseUsageTap,
   buildAnthropicPassthroughHeaders,
-  extractAnthropicNonStreamUsage,
+  extractAnthropicNonStreamUsageFromParsed,
 } from './anthropic-passthrough.js';
 import type {
   CanonicalRequest,
@@ -856,8 +856,9 @@ export class GatewayExecutor {
               const rawBody = await response.text();
               abortState.cleanup();
 
+              let parsedBody: unknown;
               try {
-                JSON.parse(rawBody);
+                parsedBody = JSON.parse(rawBody);
               } catch (parseErr) {
                 throw new GatewayError({
                   message: 'Anthropic returned invalid JSON response',
@@ -873,7 +874,7 @@ export class GatewayExecutor {
               }
 
               const latencyMs = this.now() - startedAtMs;
-              const usage = extractAnthropicNonStreamUsage(rawBody);
+              const usage = extractAnthropicNonStreamUsageFromParsed(parsedBody);
               const costUsd = usage
                 ? this.pricing.calculateCost('anthropic', target.model, usage)
                 : 0;
@@ -970,58 +971,64 @@ export class GatewayExecutor {
             let statusCode = 200;
             let errorCode: string | null = null;
             let finalized = false;
+            let finalizePromise: Promise<void> | null = null;
             let controllerClosed = false;
 
-            const finalize = async (): Promise<void> => {
-              if (finalized) {
-                return;
+            const finalize = (): Promise<void> => {
+              if (finalizePromise) {
+                return finalizePromise;
               }
               finalized = true;
               params.signal.removeEventListener('abort', onClientAbort);
-              committedAbortState.cleanup();
-              tap.finish(this.now());
 
-              try {
-                await committedReader.cancel();
-              } catch {
-                // Ignore cancel errors during teardown.
-              }
-              try {
-                committedReader.releaseLock();
-              } catch {
-                // Ignore already released lock.
-              }
+              finalizePromise = (async () => {
+                committedAbortState.cleanup();
+                tap.finish(getNow());
 
-              if (tap.sawError && errorCode === null) {
-                statusCode = 502;
-                errorCode = 'upstream_stream_error';
-              }
-              if (completedCleanly && !params.signal.aborted && errorCode === null) {
-                committedKeyPool.recordSuccess(committedProviderId, committedLabel);
-              }
-              if ((!completedCleanly || params.signal.aborted) && errorCode === null) {
-                statusCode = 499;
-                errorCode = 'client_aborted';
-              }
+                try {
+                  await committedReader.cancel();
+                } catch {
+                  // Ignore cancel errors during teardown.
+                }
+                try {
+                  committedReader.releaseLock();
+                } catch {
+                  // Ignore already released lock.
+                }
 
-              const latencyMs = this.now() - startedAtMs;
-              const ttftMs = (tap.firstTokenAtMs ?? firstChunkAtMs) - startedAtMs;
-              const costUsd = tap.usage
-                ? this.pricing.calculateCost('anthropic', committedModel, tap.usage)
-                : 0;
+                if (tap.sawError && errorCode === null) {
+                  statusCode = 502;
+                  errorCode = 'upstream_stream_error';
+                }
+                if (completedCleanly && !params.signal.aborted && errorCode === null) {
+                  committedKeyPool.recordSuccess(committedProviderId, committedLabel);
+                }
+                if ((!completedCleanly || params.signal.aborted) && errorCode === null) {
+                  statusCode = 499;
+                  errorCode = 'client_aborted';
+                }
 
-              recordUsage({
-                providerId: committedProviderId,
-                resolvedModel: committedModel,
-                credentialLabel: committedLabel,
-                statusCode,
-                errorCode,
-                fallbackCount: committedFallbackCount,
-                latencyMs,
-                ttftMs,
-                usage: tap.usage,
-                costUsd,
-              });
+                const latencyMs = getNow() - startedAtMs;
+                const ttftMs = (tap.firstTokenAtMs ?? firstChunkAtMs) - startedAtMs;
+                const costUsd = tap.usage
+                  ? this.pricing.calculateCost('anthropic', committedModel, tap.usage)
+                  : 0;
+
+                recordUsage({
+                  providerId: committedProviderId,
+                  resolvedModel: committedModel,
+                  credentialLabel: committedLabel,
+                  statusCode,
+                  errorCode,
+                  fallbackCount: committedFallbackCount,
+                  latencyMs,
+                  ttftMs,
+                  usage: tap.usage,
+                  costUsd,
+                });
+              })();
+
+              return finalizePromise;
             };
 
             const onClientAbort = (): void => {

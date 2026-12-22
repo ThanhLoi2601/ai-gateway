@@ -1,33 +1,57 @@
-# Unified AI Provider (AI Gateway)
+# Unified AI Provider (AI Gateway) — v1.1
 
-A headless, self-hosted **AI Gateway** built on **Node.js 22 LTS**, **TypeScript**, **Hono**, **Drizzle ORM**, and **SQLite (WAL)**. It exposes a single OpenAI-compatible API (`POST /v1/chat/completions`, `GET /v1/models`) in front of multiple official upstream providers using a Hub-and-Spoke Canonical IR.
+A self-hosted **AI Gateway** built on **Node.js 22 LTS**, **TypeScript**, **Hono**, **Drizzle ORM**, **SQLite (WAL)**, and a built-in **React 19 Web UI Dashboard (`/ui`)**. It runs in a single Docker container and exposes both OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) APIs in front of multiple official upstream providers.
 
 ```text
-Clients (Cursor / OpenCode / n8n / OpenAI SDK)
-   │  Authorization: Bearer vkey_...
-   ▼
-[Inbound: OpenAI Chat Completions]
-   │
-   ▼
-[Core Pipeline: Auth -> Alias Router -> Key Pool / Circuit Breaker -> First-Byte Fallback -> Async Usage Queue]
-   │  Canonical IR + AbortSignal
-   ▼
-[Upstreams: Anthropic | Google Gemini | OpenAI | OpenAI-Compatible (OpenCode Zen, OpenRouter, Ollama, vLLM)]
+Browser (/ui/) ── HttpOnly session cookie ────────────────────────┐
+Clients (Cursor / OpenCode / OpenAI SDK) ── Bearer vkey_... ──┐  │
+Claude Code / Anthropic SDK ── x-api-key vkey_... ─────────┐  │  │
+                                                           ▼  ▼  ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│  Hono Server (:8787)                                                      │
+│   ├── /ui/*        React 19 Dashboard + Streaming Chat Playground         │
+│   ├── /v1/messages Fast-Path Pass-Through (Claude) & Cross-Provider SSE   │
+│   ├── /v1/chat/*   OpenAI Chat Completions (non-stream, SSE, tools)       │
+│   └── /admin/*     Dynamic Providers, AES-256-GCM Keys, Aliases, Logs     │
+│                                                                           │
+│  Core Pipeline: Atomic Runtime Snapshot -> Router -> KeyPool Cooldowns    │
+│                 -> First-Byte Fallback -> Async SQLite WAL UsageQueue     │
+└───────────────────────────────────────────────────────────────────────────┘
+                                  │  Canonical IR + AbortSignal
+                                  ▼
+Upstreams: Anthropic | Google Gemini | OpenAI | OpenAI-Compatible
+           (OpenCode Zen/Go, OpenRouter, Ollama, External Host Bridge)
 ```
 
 ---
 
-## 1. Prerequisites
+## 1. Key Features in v1.1
 
-- **Local run:** Node.js **22 LTS+**, `pnpm` (v9+ or via `corepack`).
+- **Zero-YAML & Dynamic SQLite Config:** Boot cleanly without `config/gateway.yaml`. Create/edit providers, encrypted upstream keys (`AES-256-GCM`), and ordered fallback aliases directly in the Web UI with atomic hot-reload that **preserves KeyPool cooldowns** for unchanged keys.
+- **Built-in Web UI Dashboard (`/ui/`):** 5 screens served directly by Hono on the same port:
+  1. **Overview:** Timeframe (`24h`/`7d`/`30d`) & key/provider filters, 4 KPI metrics, Recharts timeline & model/key breakdown charts.
+  2. **Virtual keys:** Create scoped keys (allowed models, RPM, monthly budget), one-time plaintext reveal with **Claude Code**, **OpenAI SDK / Cursor**, and **OpenCode** snippets, instant revoke.
+  3. **Providers & routing:** 3 tabs — **Providers** (with **Add from preset** and custom provider editor), **Upstream keys** (realtime KeyPool health, 0-token **Test key**, secret **Rotate**), and **Model aliases** (ordered fallback priority editor).
+  4. **Request logs:** Paginated metadata-only audit log filtered by time range, virtual key, provider, model, status, and source (`API` / `Playground`).
+  5. **Chat playground:** Multi-turn streaming tester with protocol toggle (`OpenAI` / `Anthropic`), **Stop** button (`AbortController`), and per-response telemetry (`Provider`, `Resolved model`, `Fallbacks`, `TTFT`, `Latency`, `Tokens`, `Cost`).
+- **Inbound Anthropic Messages API (`/v1/messages` & `/v1/messages/count_tokens`):** Plug **Claude Code** directly into the gateway with Fast-Path Pass-Through on Claude targets (preserving `anthropic-beta`, `cache_control`, extended `thinking` + `signature`) and strict SSE cross-provider translation fallback to Gemini/OpenAI.
+- **Hardened Admin Auth:** Web UI authenticates via `POST /admin/auth/login` issuing an HMAC-signed `HttpOnly; SameSite=Strict` session cookie (with brute-force rate limiting and `X-Requested-With: fetch` CSRF enforcement on mutations). `ADMIN_MASTER_KEY` is never saved in `localStorage`/`sessionStorage`, and `Authorization: Bearer <ADMIN_MASTER_KEY>` continues to work for CLI/scripts.
+
+---
+
+## 2. Prerequisites
+
+- **Local run:** Node.js **22 LTS+**, `pnpm` (v10+ or via `corepack`).
 - **Docker run:** Docker Engine / Docker Desktop with Docker Compose v2.
 - At least one upstream API key (or a local Ollama instance).
 
 ---
 
-## 2. Local Quick Start (Windows PowerShell & macOS/Linux)
+## 3. Quick Start (Zero-YAML Mode)
 
-### 2.1 Install dependencies
+You can start `ai-gateway` with **only `.env`** — no `config/gateway.yaml` file is required.
+
+### 3.1 Install dependencies
 
 **Windows PowerShell:**
 ```powershell
@@ -40,14 +64,14 @@ corepack enable
 pnpm install
 ```
 
-### 2.2 Create `.env`
+### 3.2 Create `.env`
 
 **Windows PowerShell:**
 ```powershell
 Copy-Item .env.example .env
 # Generate ADMIN_MASTER_KEY (at least 32 chars)
 node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"
-# Optional: generate ENCRYPTION_MASTER_KEY (64-char hex for AES-256-GCM DB secrets)
+# Generate ENCRYPTION_MASTER_KEY (64-char hex, required for storing upstream keys in SQLite)
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
@@ -55,117 +79,91 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```bash
 cp .env.example .env
 openssl rand -hex 24   # -> ADMIN_MASTER_KEY
-openssl rand -hex 32   # -> ENCRYPTION_MASTER_KEY (optional)
+openssl rand -hex 32   # -> ENCRYPTION_MASTER_KEY (required for DB upstream keys)
 ```
 
-Fill in `ADMIN_MASTER_KEY` and the upstream API keys you plan to use (e.g. `ANTHROPIC_KEY_1`, `GEMINI_KEY_1`, `OPENAI_KEY_1`).
+Set `ADMIN_MASTER_KEY` and `ENCRYPTION_MASTER_KEY` in `.env`. If you also want YAML baseline config alongside DB overrides, copy `config/gateway.example.yaml` to `config/gateway.yaml` (DB records always take precedence over YAML).
 
-### 2.3 Create `config/gateway.yaml`
+### 3.3 Build & start the gateway
 
 **Windows PowerShell:**
 ```powershell
-Copy-Item config/gateway.example.yaml config/gateway.yaml
-```
-
-**macOS / Linux:**
-```bash
-cp config/gateway.example.yaml config/gateway.yaml
-```
-
-Important notes:
-- Every active `env:VAR_NAME` reference in `config/gateway.yaml` **must** be set in `.env` — startup fails fast if a referenced variable is missing or empty. Remove or comment out providers you do not use (and remove them from `aliases.*.targets`).
-- For local Ollama outside Docker, change `ollama-local.baseUrl` from `http://host.docker.internal:11434/v1` to `http://127.0.0.1:11434/v1`.
-
-### 2.4 Migrate SQLite & start the server
-
-Migrations also run automatically on server startup, and can be executed explicitly at any time:
-
-**Windows PowerShell:**
-```powershell
-corepack.cmd pnpm db:migrate
-corepack.cmd pnpm dev        # watch mode
-# or production build:
-corepack.cmd pnpm build
+corepack.cmd pnpm build   # builds dist/ (server) and web/dist/ (dashboard)
 corepack.cmd pnpm start
 ```
 
 **macOS / Linux:**
 ```bash
-pnpm db:migrate
-pnpm dev                     # watch mode
-# or production build:
 pnpm build && pnpm start
 ```
 
-### 2.5 Create a Virtual Key via CLI
+Open **`http://localhost:8787/`** (redirects `302` to **`/ui/`**) and sign in with your `ADMIN_MASTER_KEY`.
 
-The plaintext `apiKey` (`vkey_...`) is printed **once** — only its SHA-256 hash is stored in SQLite.
+### 3.4 Frontend + backend dev mode (hot reload)
 
-**Windows PowerShell:**
-```powershell
-corepack.cmd pnpm cli -- key create --name cursor --models smart,fast
-```
+Run backend and Vite dev server in two terminals (`web/vite.config.ts` proxies `/admin` and `/healthz` to `http://localhost:8787`):
 
-**macOS / Linux:**
 ```bash
-pnpm cli -- key create --name cursor --models smart,fast
-```
+# Terminal 1 (backend :8787)
+pnpm dev
 
-### 2.6 Verify endpoints
-
-**Windows PowerShell:**
-```powershell
-Invoke-RestMethod http://localhost:8787/healthz
-
-$headers = @{ Authorization = "Bearer $env:ADMIN_MASTER_KEY" }
-Invoke-RestMethod http://localhost:8787/admin/usage -Headers $headers
-Invoke-RestMethod http://localhost:8787/admin/providers/status -Headers $headers
-```
-
-**macOS / Linux:**
-```bash
-curl -s http://localhost:8787/healthz
-curl -s http://localhost:8787/admin/usage -H "Authorization: Bearer $ADMIN_MASTER_KEY"
-curl -s http://localhost:8787/admin/providers/status -H "Authorization: Bearer $ADMIN_MASTER_KEY"
+# Terminal 2 (Vite UI :5173)
+pnpm dev:web
 ```
 
 ---
 
-## 3. Docker Compose Deployment
+## 4. Setting Up Providers via Web UI Presets
 
-1. Prepare `.env` and `config/gateway.yaml` (same steps as §2.2–§2.3).
-   - Keep `ollama-local.baseUrl` as `http://host.docker.internal:11434/v1` — `docker-compose.yml` configures `extra_hosts: ["host.docker.internal:host-gateway"]` so the container can reach Ollama running on the host.
-   - `docker-compose.yml` mounts `./config/gateway.yaml:/app/config/gateway.yaml:ro` (read-only) and persists SQLite in the named Docker volume `ai_gateway_data` mapped to `/app/data`.
-2. Build and start:
-   ```bash
-   docker compose up -d --build
-   docker compose ps
-   docker compose logs -f
-   ```
-3. Manage Virtual Keys and inspect usage inside the running container (no `tsx` required):
-   ```bash
-   docker compose exec ai-gateway node dist/cli/index.js key create --name cursor --models smart,fast
-   docker compose exec ai-gateway node dist/cli/index.js key list
-   docker compose exec ai-gateway node dist/cli/index.js usage --days 7
-   ```
-4. Verify health:
-   ```bash
-   curl -s http://localhost:8787/healthz
-   ```
+### OpenCode Go / Zen Preset
+1. Open **`http://localhost:8787/ui/providers`**.
+2. Click **Add from preset**.
+3. Select **OpenCode Zen** (`https://opencode.ai/zen/v1`, `openai_compat`) or **OpenCode Go** (adjust `baseUrl` if your plan uses a different endpoint).
+4. Save the provider, switch to the **Upstream keys** tab, click **Add key**, paste your OpenCode API key (encrypted with AES-256-GCM), and click **Test key** to verify connectivity (`HTTP 200`, latency, model count).
+5. Switch to **Model aliases**, click **Create alias** (for example `smart` or `code`), and order your primary and fallback targets.
 
-The container runs as the non-root `node` user on `node:22-slim`, includes a built-in Node 22 `HEALTHCHECK` against `/healthz`, and uses `stop_grace_period: 15s` so `SIGTERM` drains in-flight requests and flushes the async usage queue before exit.
+### Plugging an External Proxy / Bridge (`host.docker.internal`)
+`ai-gateway` intentionally keeps its core clean of reverse-engineered OAuth cookies or CLI subprocess hacks. When you run an external local HTTP proxy or bridge on the host machine:
+1. Go to **Providers → Add from preset**.
+2. Choose **External Bridge (OpenAI-compat)** (`http://host.docker.internal:8080/v1`) or **External Bridge (Anthropic)** (`http://host.docker.internal:8080`).
+   - Inside Docker, `docker-compose.yml` configures `extra_hosts: ["host.docker.internal:host-gateway"]` so the container reaches your host port automatically.
+   - When running directly on your machine (outside Docker), change `host.docker.internal` to `127.0.0.1` (same applies to **Ollama (Local)**).
+3. Attach the bridge's token (or placeholder key if the bridge does not require auth) under **Upstream keys** and reference it in any alias or call `<provider>/<model>` directly.
 
 ---
 
-## 4. Client Configuration Examples
+## 5. Connecting Clients
 
-Use the gateway base URL `http://localhost:8787/v1` (or your host/LAN IP) and a Virtual Key (`vkey_...`).
+First create a Virtual Key (`vkey_...`) under **Virtual keys → Create key** (or via CLI: `pnpm cli -- key create --name claude-code`).
+
+### Claude Code (`/v1/messages`)
+Set **`ANTHROPIC_BASE_URL` without a `/v1` suffix** — Claude Code appends `/v1/messages` automatically:
+
+**macOS / Linux:**
+```bash
+export ANTHROPIC_BASE_URL="http://localhost:8787"
+export ANTHROPIC_API_KEY="vkey_..."
+export ANTHROPIC_MODEL="smart"   # or claude-sonnet-4-5 / anthropic/claude-sonnet-4-5
+claude
+```
+
+**Windows PowerShell:**
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://localhost:8787"
+$env:ANTHROPIC_API_KEY = "vkey_..."
+$env:ANTHROPIC_MODEL = "smart"
+claude
+```
+
+- When the resolved target is `anthropic`, `/v1/messages` runs **Fast-Path Pass-Through**, forwarding `anthropic-version` and `anthropic-beta`, preserving prompt caching (`cache_control`), extended thinking (`thinking` + `signature`), and tapping cache token usage without buffering SSE.
+- When an alias falls back (or resolves) to `gemini` / `openai` / `openai_compat`, the gateway translates requests and emits strict Anthropic SSE block sequencing (`content_block_stop` before opening the next block).
+- `POST /v1/messages/count_tokens` forwards to Anthropic directly or returns a deterministic heuristic count (`X-Gateway-Token-Count-Mode: heuristic`) for non-Anthropic targets.
 
 ### Cursor
 1. Open **Settings → Models → OpenAI API Key**.
 2. Set **OpenAI API Key** to your `vkey_...`.
 3. Enable **Override OpenAI Base URL** and set it to `http://localhost:8787/v1`.
-4. Add custom model names matching your configured aliases (e.g. `smart`, `fast`, `code`) or direct prefix models (e.g. `anthropic/claude-sonnet-4-5`, `gemini/gemini-2.5-pro`).
+4. Add custom model names matching your aliases (e.g. `smart`, `fast`, `code`) or direct prefix routes (e.g. `anthropic/claude-sonnet-4-5`, `gemini/gemini-2.5-pro`).
 
 ### OpenCode
 Add an OpenAI-compatible provider entry in `opencode.json`:
@@ -182,7 +180,6 @@ Add an OpenAI-compatible provider entry in `opencode.json`:
       },
       "models": {
         "smart": { "name": "Gateway Smart" },
-        "fast": { "name": "Gateway Fast" },
         "code": { "name": "Gateway Code" }
       }
     }
@@ -190,134 +187,83 @@ Add an OpenAI-compatible provider entry in `opencode.json`:
 }
 ```
 
-### n8n
-1. Create a new **OpenAI** credential in n8n.
-2. Set **API Key** to your `vkey_...`.
-3. Set **Base URL** to `http://localhost:8787/v1`.
-4. In your OpenAI Chat Model / HTTP Request node, select or enter a model alias such as `smart`, `fast`, or `code`.
-   - If n8n runs inside Docker alongside `ai-gateway`, use `http://host.docker.internal:8787/v1` (or the shared Docker network service name `http://ai-gateway:8787/v1`).
-
-### OpenAI SDK (Node.js / TypeScript)
-```ts
-import OpenAI from 'openai';
-
-const client = new OpenAI({
-  baseURL: 'http://localhost:8787/v1',
-  apiKey: process.env.AI_GATEWAY_VIRTUAL_KEY,
-});
-
-// Non-stream
-const completion = await client.chat.completions.create({
-  model: 'smart',
-  messages: [{ role: 'user', content: 'Summarize SQLite WAL mode in one sentence.' }],
-});
-console.log(completion.choices[0]?.message.content);
-
-// Streaming with usage
-const stream = await client.chat.completions.create({
-  model: 'fast',
-  stream: true,
-  stream_options: { include_usage: true },
-  messages: [{ role: 'user', content: 'Say hi!' }],
-});
-for await (const chunk of stream) {
-  process.stdout.write(chunk.choices[0]?.delta.content ?? '');
-}
-```
-
-### OpenAI SDK (Python)
-```python
-import os
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="http://localhost:8787/v1",
-    api_key=os.environ["AI_GATEWAY_VIRTUAL_KEY"],
-)
-
-# Non-stream
-resp = client.chat.completions.create(
-    model="smart",
-    messages=[{"role": "user", "content": "Hello from Python!"}],
-)
-print(resp.choices[0].message.content)
-
-# Streaming with usage
-stream = client.chat.completions.create(
-    model="fast",
-    stream=True,
-    stream_options={"include_usage": True},
-    messages=[{"role": "user", "content": "Count 1 to 3."}],
-)
-for chunk in stream:
-    if chunk.choices and chunk.choices[0].delta.content:
-        print(chunk.choices[0].delta.content, end="", flush=True)
-```
+### OpenAI SDK (Node.js / Python)
+Point `baseURL` / `base_url` at `http://localhost:8787/v1` and pass `apiKey` / `api_key` as your `vkey_...`.
 
 ---
 
-## 5. Model Aliases, Fallback & Key Rotation
+## 6. Docker Compose (Single-Container Multi-stage Build)
 
-- **Model aliases:** Map friendly names (`smart`, `fast`, `code`) to an ordered list of `{ provider, model }` targets in `config/gateway.yaml`.
-- **Direct provider prefix:** When `allowDirectProviderPrefix: true`, clients can also call `<provider>/<model>` directly (e.g. `gemini/gemini-2.5-pro`, `anthropic/claude-sonnet-4-5`).
-- **Round-robin key rotation & cooldowns:**
-  - `429 Too Many Requests`: rotates to the next healthy key and places the limited key on cooldown using `Retry-After` (or exponential backoff starting at `rateLimitCooldownMs`, capped at `maxCooldownMs`).
-  - `5xx` / timeout / network errors: retries up to 1 additional key on the same provider before falling back to the next target; after `consecutiveErrorsToTrip` consecutive errors, opens the circuit for `circuitOpenMs`.
-  - `401` / `403` (or Gemini `API_KEY_INVALID`/`API_KEY_EXPIRED`): rotates to the next key/target and cools down the failing key for 10 minutes with a `WARN` log (key value never logged).
-- **Strict first-byte fallback boundary:**
-  - Retries and fallbacks happen **only before the first byte / SSE event** is sent to the client.
-  - Client errors (`400`, `413`, `422`) are returned immediately without fallback.
-  - Post-first-byte streaming failures emit a clean SSE `event: error` frame and close the stream (never silently switching providers mid-stream).
-  - Client disconnects propagate `AbortSignal` end-to-end to cancel upstream requests immediately and halt fallbacks.
-- **Diagnostic response headers:** Every `/v1/chat/completions` response includes `X-Request-Id`, `X-Gateway-Provider`, `X-Gateway-Model`, and `X-Gateway-Fallback-Count`.
+The 3-stage `Dockerfile` builds `web/dist` (`web-builder`), compiles the TypeScript server and prunes dev dependencies (`server-builder`), and copies `dist/`, `drizzle/`, and `web/dist/` into a minimal non-root `node:22-slim` image (`runner`).
 
----
-
-## 6. Security Hardening
-
-- **Virtual Keys:** Stored exclusively as SHA-256 hex hashes (`key_hash`); plaintext keys are returned once at creation and soft revocation takes effect immediately (`401`).
-- **Admin Auth:** Constant-time comparison via `crypto.timingSafeEqual` on SHA-256 digests (`ADMIN_MASTER_KEY`, minimum 32 characters).
-- **Encryption at rest:** `src/security/crypto.ts` provides AES-256-GCM encryption (`v1:<iv>:<tag>:<ciphertext>`) for DB-stored secrets in `provider_credentials` (`ENCRYPTION_MASTER_KEY`).
-- **Header-only upstream auth:** Gemini keys are sent via `x-goog-api-key` (never URL query strings).
-- **Recursive log redaction:** Structured JSON logger redacts sensitive headers (`Authorization`, `x-api-key`, `x-goog-api-key`, `Cookie`, etc.), inline token patterns (`Bearer ...`, `vkey_...`, `sk-ant-...`, `sk-...`, `AIza...`), and prompt/completion/reasoning/tool payload fields by default. Error responses are also passed through `redactString`.
-- **SQLite WAL & graceful shutdown:** WAL mode with `synchronous = NORMAL`, `busy_timeout = 5000`, `foreign_keys = ON`. Usage logs are batched asynchronously via `UsageQueue` and flushed synchronously (`flushNow()`) on `SIGTERM`/`SIGINT` after active HTTP/SSE requests finish.
-- **Hardened container:** Multi-stage `node:22-slim` image, pruned production `node_modules`, non-root `node` user, read-only config mount, built-in Node 22 healthcheck.
+1. Prepare `.env` with `ADMIN_MASTER_KEY` and `ENCRYPTION_MASTER_KEY`.
+2. For **Zero-YAML mode** in Docker, remove or comment out the `./config/gateway.yaml:/app/config/gateway.yaml:ro` bind mount in `docker-compose.yml` (or keep it if using a YAML baseline).
+3. Build and start:
+   ```bash
+   docker compose up -d --build
+   docker compose ps
+   docker compose logs -f
+   ```
+4. Verify:
+   ```bash
+   curl -s http://localhost:8787/healthz
+   curl -I http://localhost:8787/        # 302 Location: /ui/
+   ```
+5. CLI inside the running container:
+   ```bash
+   docker compose exec ai-gateway node dist/cli/index.js key create --name cursor --models smart,code
+   docker compose exec ai-gateway node dist/cli/index.js key list
+   docker compose exec ai-gateway node dist/cli/index.js usage --days 7
+   ```
 
 ---
 
-## 7. CLI & Admin API Reference
+## 7. Security & Architecture Invariants
 
-### Admin CLI
-Run locally with `pnpm cli -- ...` (Windows: `corepack.cmd pnpm cli -- ...`) or in Docker with `docker compose exec ai-gateway node dist/cli/index.js ...`:
+- **Virtual Keys:** Stored solely as SHA-256 hex hashes; plaintext shown once at creation; revocation takes effect immediately (`401`). Monthly budget is checked before RPM consumption.
+- **Admin Session Auth:** Constant-time comparison (`crypto.timingSafeEqual` on SHA-256 digests), HMAC-signed `HttpOnly; SameSite=Strict` cookie (`ai_gw_session`, 12h TTL), IP brute-force rate limit (`429 Retry-After`), and `X-Requested-With: fetch` CSRF header check on cookie-authenticated mutations. Bearer token remains supported for CLI/scripts.
+- **Encryption at rest:** `provider_credentials.encrypted_secret` uses AES-256-GCM (`ENCRYPTION_MASTER_KEY`). `GET /admin/credentials` reads only `key_hint` and **never decrypts secrets**.
+- **Header-only upstream auth & log redaction:** Gemini keys use `x-goog-api-key` (never URL query params). Sensitive headers, tokens, prompts, and completions are redacted from logs by default.
+- **Strict first-byte fallback & `AbortSignal`:** Retries/fallbacks occur only before the first byte is emitted. Client disconnects cancel upstream streams immediately and halt fallback loops.
+- **SQLite WAL & async usage queue:** Writes are batched asynchronously via `UsageQueue` and flushed on `SIGTERM`/`SIGINT`.
 
-| Command | Description |
-|---|---|
-| `key create --name <name> [--models <m1,m2>] [--rpm <int>] [--budget <usd>] [--json] [--db <path>]` | Create a Virtual Key (prints `apiKey` once) |
-| `key list [--json] [--db <path>]` | List Virtual Key metadata (never prints `keyHash` or `apiKey`) |
-| `key revoke <id> [--json] [--db <path>]` | Soft-revoke a Virtual Key immediately |
-| `usage [--days <int>] [--provider <id>] [--key <id>] [--json] [--db <path>]` | Show aggregated token, latency, TTFT, and cost summary |
-| `--help` | Show CLI help |
+---
 
-### HTTP Endpoints
+## 8. HTTP API Reference
 
 | Method & Path | Auth | Purpose |
 |---|---|---|
-| `GET /healthz` | Public | SQLite liveness check (`SELECT 1`), uptime, and loaded provider count |
-| `GET /v1/models` | `Bearer vkey_...` | List aliases and direct models allowed for the Virtual Key |
-| `POST /v1/chat/completions` | `Bearer vkey_...` | OpenAI-compatible chat completions (non-stream, SSE, tools) |
-| `POST /admin/virtual-keys` | `Bearer ADMIN_MASTER_KEY` | Create a Virtual Key (`201`, returns `apiKey` once) |
-| `GET /admin/virtual-keys` | `Bearer ADMIN_MASTER_KEY` | List Virtual Keys (metadata only) |
-| `DELETE /admin/virtual-keys/:id` | `Bearer ADMIN_MASTER_KEY` | Soft-revoke a Virtual Key |
-| `GET /admin/usage?from=&to=&virtualKeyId=&provider=` | `Bearer ADMIN_MASTER_KEY` | Query usage, latency, TTFT, and cost breakdowns |
-| `GET /admin/providers/status` | `Bearer ADMIN_MASTER_KEY` | Inspect key pool health, cooldowns, and error counts (no secrets) |
+| `GET /` | Public | Redirects `302` to `/ui/` |
+| `GET /ui/*` | Public | Serves Web UI SPA (`web/dist`) with `index.html` fallback |
+| `GET /healthz` | Public | SQLite liveness check, uptime, loaded provider count |
+| `GET /v1/models` | `Bearer vkey_...` | List aliases and direct models allowed for the key |
+| `POST /v1/chat/completions` | `Bearer vkey_...` | OpenAI chat completions (non-stream, SSE, tools) |
+| `POST /v1/messages` | `x-api-key` or `Bearer vkey_...` | Anthropic Messages API (Fast-Path or translated SSE) |
+| `POST /v1/messages/count_tokens` | `x-api-key` or `Bearer vkey_...` | Token counting (upstream forward or heuristic) |
+| `POST /admin/auth/login` | Public (rate-limited) | Exchange `ADMIN_MASTER_KEY` for `HttpOnly` session cookie |
+| `POST /admin/auth/logout` | Cookie / Bearer | Clear session cookie |
+| `GET /admin/auth/me` | Cookie / Bearer | Inspect current auth session |
+| `GET /admin/presets` | Cookie / Bearer | Provider preset catalog |
+| `GET/POST/PATCH/DELETE /admin/providers` | Cookie / Bearer | Dynamic providers CRUD (`409` if referenced unless `?force=true`) |
+| `GET/POST/PATCH/DELETE /admin/credentials` | Cookie / Bearer | Encrypted upstream keys CRUD (never decrypts on list) |
+| `POST /admin/credentials/:id/test` | Cookie / Bearer | 0-token upstream connectivity & key probe |
+| `GET/POST/PATCH/DELETE /admin/aliases` | Cookie / Bearer | Model aliases & ordered fallback targets CRUD |
+| `GET/POST/DELETE /admin/virtual-keys` | Cookie / Bearer | Virtual key lifecycle |
+| `GET /admin/usage` | Cookie / Bearer | Aggregated requests, tokens, latency, TTFT, and cost |
+| `GET /admin/logs` | Cookie / Bearer | Paginated metadata-only request logs |
+| `POST /admin/playground/chat` | Cookie / Bearer | Streaming / non-stream test chat (`source=playground`) |
 
 ---
 
-## 8. Development Verification
+## 9. Development Verification Commands
 
 ```bash
-pnpm typecheck   # tsc --noEmit
-pnpm lint        # biome check .
+pnpm typecheck   # tsc --noEmit (server + web/)
+pnpm lint        # biome check . (server + web/)
 pnpm test        # vitest run
-pnpm build       # tsc -p tsconfig.build.json
+pnpm build       # builds dist/ (server) and web/dist/ (web/)
+pnpm dev         # Hono backend watch mode (:8787)
+pnpm dev:web     # Vite dev server (:5173, proxies /admin -> :8787)
 ```
+
+On Windows PowerShell without global `pnpm` shim, prefix commands with `corepack.cmd pnpm`.

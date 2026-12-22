@@ -193,18 +193,6 @@ export function createVirtualKeyAuthMiddleware(
       });
     }
 
-    if (record.rateLimitRpm !== null) {
-      const rateLimit = rateLimiter.consume(record.id, record.rateLimitRpm);
-      if (!rateLimit.allowed) {
-        c.header('Retry-After', String(rateLimit.retryAfterSec));
-        return respondError(429, {
-          message: `Virtual key rate limit exceeded (${record.rateLimitRpm} requests per minute)`,
-          type: 'rate_limit_error',
-          code: 'virtual_key_rate_limited',
-        });
-      }
-    }
-
     if (record.monthlyBudgetUsd !== null) {
       const monthStartMs = getUtcMonthStartMs(now());
       const persistedSpend = getVirtualKeySpendSince(db, record.id, monthStartMs);
@@ -215,6 +203,18 @@ export function createVirtualKeyAuthMiddleware(
           message: `Virtual key monthly budget exceeded ($${record.monthlyBudgetUsd})`,
           type: 'rate_limit_error',
           code: 'monthly_budget_exceeded',
+        });
+      }
+    }
+
+    if (record.rateLimitRpm !== null) {
+      const rateLimit = rateLimiter.consume(record.id, record.rateLimitRpm);
+      if (!rateLimit.allowed) {
+        c.header('Retry-After', String(rateLimit.retryAfterSec));
+        return respondError(429, {
+          message: `Virtual key rate limit exceeded (${record.rateLimitRpm} requests per minute)`,
+          type: 'rate_limit_error',
+          code: 'virtual_key_rate_limited',
         });
       }
     }

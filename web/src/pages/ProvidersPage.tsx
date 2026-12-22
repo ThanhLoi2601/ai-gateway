@@ -1066,7 +1066,7 @@ export function ProvidersPage() {
                                 className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-white px-2.5 py-1 text-xs font-medium text-[#b91c1c] hover:bg-[#fef2f2]"
                               >
                                 <Trash2 className="h-3 w-3" />
-                                Delete
+                                {cred.source === 'override' ? 'Revert' : 'Delete'}
                               </button>
                             ) : null}
                           </div>
@@ -1679,13 +1679,17 @@ export function ProvidersPage() {
         open={deleteCredTarget !== null}
         onClose={() => setDeleteCredTarget(null)}
         onConfirm={() => void handleDeleteCredential()}
-        title="Delete upstream key?"
-        description={
-          deleteCredTarget
-            ? `Removes "${deleteCredTarget.label}" (${deleteCredTarget.keyHint}) from ${deleteCredTarget.providerId}.`
-            : undefined
+        title={
+          deleteCredTarget?.source === 'override' ? 'Revert key override?' : 'Delete upstream key?'
         }
-        confirmLabel="Delete key"
+        description={
+          deleteCredTarget?.source === 'override'
+            ? `Removes the DB override for "${deleteCredTarget.label}" (${deleteCredTarget.keyHint}) and restores its gateway.yaml key for ${deleteCredTarget.providerId}.`
+            : deleteCredTarget
+              ? `Removes "${deleteCredTarget.label}" (${deleteCredTarget.keyHint}) from ${deleteCredTarget.providerId}.`
+              : undefined
+        }
+        confirmLabel={deleteCredTarget?.source === 'override' ? 'Revert override' : 'Delete key'}
         destructive
         busy={deleteCredBusy}
       />

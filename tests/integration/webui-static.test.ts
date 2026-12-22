@@ -113,6 +113,14 @@ describe('Web UI static serving, SPA fallback & redirects', () => {
     expect(cssRes.headers.get('content-type')).toContain('text/css');
     expect(await cssRes.text()).toBe('body { background: #f7f8fa; }');
 
+    // Missing assets under /ui/assets/* return 404 instead of SPA index.html
+    for (const missingAsset of ['/ui/assets/missing.js', '/ui/assets/missing.css']) {
+      const res = await app.request(missingAsset);
+      expect(res.status).toBe(404);
+      expect(res.headers.get('content-type')).not.toContain('text/html');
+      expect(await res.text()).not.toContain('MOCK_UI_SPA');
+    }
+
     // Traversal attempts must never escape web/dist
     const traversalEncoded = await app.request('/ui/..%2fpackage.json');
     expect(traversalEncoded.status).toBe(400);

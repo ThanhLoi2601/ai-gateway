@@ -151,7 +151,8 @@ export async function streamPlaygroundChat(
 
     buffer += decoder.decode();
     if (buffer.length > 0) {
-      processLine(buffer);
+      const finalLine = buffer.endsWith('\r') ? buffer.slice(0, -1) : buffer;
+      processLine(finalLine);
     }
     processLine('');
   } finally {

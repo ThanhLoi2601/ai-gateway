@@ -182,6 +182,13 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
           code: 'invalid_path',
         });
       }
+      if (decodedPath.startsWith('/ui/assets/')) {
+        return sendErrorResponse(c, 404, {
+          message: 'Asset not found',
+          type: 'not_found_error',
+          code: 'not_found',
+        });
+      }
       const html = await readFile(indexHtmlPath, 'utf-8');
       c.header('Cache-Control', 'no-cache');
       return c.html(html, 200);

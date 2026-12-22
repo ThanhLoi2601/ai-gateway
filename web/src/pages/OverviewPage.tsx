@@ -83,7 +83,7 @@ function buildTimelineSeries(logs: UsageLogItem[], timeframe: Timeframe): Timeli
     }
     const bucketKey = dt.getTime();
     const existing = bucketMap.get(bucketKey);
-    const totalTokens = log.inputTokens + log.outputTokens + log.cacheReadTokens;
+    const totalTokens = log.inputTokens + log.outputTokens;
     if (existing) {
       existing.costUsd += log.costUsd;
       existing.tokens += totalTokens;

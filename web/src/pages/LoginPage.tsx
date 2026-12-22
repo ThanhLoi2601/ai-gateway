@@ -13,20 +13,25 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [retryAfterSec, setRetryAfterSec] = useState(0);
 
+  const isRateLimited = retryAfterSec > 0;
+  const alertMessage = isRateLimited
+    ? `Too many failed attempts. Wait ${retryAfterSec}s before trying again.`
+    : errorMessage;
+
   useEffect(() => {
-    if (retryAfterSec <= 0) {
+    if (!isRateLimited) {
       return;
     }
     const id = window.setInterval(() => {
       setRetryAfterSec((prev) => (prev > 1 ? prev - 1 : 0));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [retryAfterSec]);
+  }, [isRateLimited]);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmed = adminKey.trim();
-    if (!trimmed || submitting || retryAfterSec > 0) {
+    if (!trimmed || submitting || isRateLimited) {
       return;
     }
     setSubmitting(true);
@@ -44,7 +49,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
         } else if (error.status === 429) {
           const wait = error.retryAfterSec ?? 60;
           setRetryAfterSec(wait);
-          setErrorMessage(`Too many failed attempts. Wait ${wait}s before trying again.`);
+          setErrorMessage(null);
         } else {
           setErrorMessage(error.message);
         }
@@ -56,7 +61,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
     }
   };
 
-  const disabled = submitting || retryAfterSec > 0 || adminKey.trim().length === 0;
+  const disabled = submitting || isRateLimited || adminKey.trim().length === 0;
 
   return (
     <div className="login-grid-bg flex min-h-screen items-center justify-center px-4 py-12">
@@ -114,17 +119,13 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             </div>
           </div>
 
-          {errorMessage ? (
+          {alertMessage ? (
             <div
               role="alert"
               className="flex items-start gap-2.5 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-sm text-[#b91c1c]"
             >
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>
-                {retryAfterSec > 0
-                  ? `Too many failed attempts. Wait ${retryAfterSec}s before trying again.`
-                  : errorMessage}
-              </span>
+              <span>{alertMessage}</span>
             </div>
           ) : null}
 
@@ -135,7 +136,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
           >
             {submitting
               ? 'Signing in...'
-              : retryAfterSec > 0
+              : isRateLimited
                 ? `Retry in ${retryAfterSec}s`
                 : 'Sign in'}
           </button>

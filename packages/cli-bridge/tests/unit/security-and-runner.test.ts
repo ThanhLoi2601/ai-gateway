@@ -66,11 +66,20 @@ describe('security, driver args & process runner', () => {
     };
 
     const agyArgs = agyDriver.buildArgs(baseOpts);
+    expect(agyArgs).not.toContain('--print');
+    expect(agyArgs).not.toContain('-p');
+    expect(agyArgs).not.toContain('--prompt');
+    expect(agyArgs.some((arg) => arg.startsWith('--print='))).toBe(false);
+    expect(agyArgs).toContain('--output-format');
+    expect(agyArgs).toContain('stream-json');
+    expect(agyArgs).toContain('--disable-slash-commands');
     expect(agyArgs).toContain('--sandbox');
     expect(agyArgs).toContain('--mode');
     expect(agyArgs).toContain('plan');
     expect(agyArgs).toContain('--print-timeout');
     expect(agyArgs).toContain('90s');
+    expect(agyArgs).toContain('--model');
+    expect(agyArgs).toContain('test-model');
     expect(agyArgs).toContain('--effort');
     expect(agyArgs).toContain('medium');
     expect(agyArgs.join(' ')).not.toContain('SUPER_SECRET_PROMPT_TEXT');

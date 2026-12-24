@@ -22,8 +22,10 @@ export const agyDriver: CliDriver = {
 
   buildArgs(options: DriverRunOptions): string[] {
     const timeoutSec = Math.max(1, Math.ceil(options.timeoutMs / 1000));
+    // NOTE: `agy --print` (`-p`) takes a string prompt argument, not a boolean flag.
+    // Omitting `--print` with `--output-format stream-json` and piped stdin runs
+    // non-interactive print mode reading the full prompt from stdin.
     const args = [
-      '--print',
       '--output-format',
       'stream-json',
       '--disable-slash-commands',
@@ -71,8 +73,116 @@ export const agyDriver: CliDriver = {
   },
 
   mapNdjsonEvent(parsed: Record<string, unknown>, state: DriverParseState): BridgeStreamEvent[] {
+    const agyEvent = typeof parsed.event === 'string' ? parsed.event : '';
     const eventType = typeof parsed.type === 'string' ? parsed.type : '';
     const events: BridgeStreamEvent[] = [];
+
+    if (agyEvent.length > 0) {
+      if (
+        agyEvent === 'init' ||
+        agyEvent === 'system' ||
+        agyEvent === 'status' ||
+        agyEvent === 'ping'
+      ) {
+        return [{ type: 'ignore' }];
+      }
+
+      if (agyEvent === 'error') {
+        return [{ type: 'error', message: extractErrorMessage(parsed) ?? 'agy CLI error' }];
+      }
+
+      if (agyEvent === 'step_update' && isRecord(parsed.step_update)) {
+        const stepUpdate = parsed.step_update;
+        const stepType = typeof stepUpdate.step_type === 'string' ? stepUpdate.step_type : '';
+        const stepState = typeof stepUpdate.state === 'string' ? stepUpdate.state : '';
+
+        if (
+          stepState.toUpperCase() === 'ERROR' ||
+          (typeof stepUpdate.error === 'string' && stepUpdate.error.length > 0)
+        ) {
+          return [
+            {
+              type: 'error',
+              message:
+                extractErrorMessage(stepUpdate) ??
+                extractErrorMessage(parsed) ??
+                'agy CLI step error',
+            },
+          ];
+        }
+
+        if (stepType !== 'user_input') {
+          const thinkingDelta =
+            typeof stepUpdate.thinking_delta === 'string'
+              ? stepUpdate.thinking_delta
+              : typeof stepUpdate.reasoning_delta === 'string'
+                ? stepUpdate.reasoning_delta
+                : typeof stepUpdate.thought_delta === 'string'
+                  ? stepUpdate.thought_delta
+                  : '';
+          if (thinkingDelta.length > 0) {
+            events.push({ type: 'reasoning_delta', text: thinkingDelta });
+          }
+
+          if (typeof stepUpdate.text_delta === 'string' && stepUpdate.text_delta.length > 0) {
+            if (stepType === 'thinking' || stepType === 'thought' || stepType === 'reasoning') {
+              events.push({ type: 'reasoning_delta', text: stepUpdate.text_delta });
+            } else {
+              state.emittedDeltaText = true;
+              events.push({ type: 'text_delta', text: stepUpdate.text_delta });
+            }
+          }
+        }
+
+        const usage = extractGenericUsage(stepUpdate) ?? extractGenericUsage(parsed);
+        if (usage) {
+          events.push(recordUsageOnState(state, usage));
+        }
+        return events.length > 0 ? events : [{ type: 'ignore' }];
+      }
+
+      if (agyEvent === 'result') {
+        const resObj = isRecord(parsed.result) ? parsed.result : parsed;
+        const status = typeof resObj.status === 'string' ? resObj.status.toUpperCase() : '';
+        const finishedReason =
+          typeof resObj.finished_reason === 'string' ? resObj.finished_reason.toLowerCase() : '';
+        const hasErrorField = typeof resObj.error === 'string' && resObj.error.length > 0;
+
+        if (
+          status === 'ERROR' ||
+          resObj.is_error === true ||
+          finishedReason === 'error' ||
+          hasErrorField
+        ) {
+          return [
+            {
+              type: 'error',
+              message:
+                extractErrorMessage(resObj) ??
+                extractErrorMessage(parsed) ??
+                'agy CLI returned an error result',
+            },
+          ];
+        }
+
+        const fallbackText =
+          typeof resObj.response === 'string'
+            ? resObj.response
+            : typeof resObj.result === 'string'
+              ? resObj.result
+              : '';
+        if (fallbackText.length > 0 && !state.emittedDeltaText && !state.emittedAssistantText) {
+          state.emittedAssistantText = true;
+          events.push({ type: 'text_delta', text: fallbackText });
+        }
+
+        const usage = extractGenericUsage(resObj) ?? extractGenericUsage(parsed);
+        if (usage) {
+          events.push(recordUsageOnState(state, usage));
+        }
+        return events.length > 0 ? events : [{ type: 'ignore' }];
+      }
+    }
 
     if (
       eventType === 'system' ||

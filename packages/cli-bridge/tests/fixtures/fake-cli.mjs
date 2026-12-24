@@ -119,20 +119,108 @@ async function main() {
   }
 
   if (mode === 'agy-ndjson') {
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === '--print' || arg === '-p' || arg === '--prompt') {
+        const next = args[i + 1];
+        if (next === undefined) {
+          process.stderr.write('flag needs an argument: -print\n');
+          process.exit(2);
+        }
+        if (next.startsWith('-')) {
+          process.stderr.write(
+            `Error: ${arg} took "${next}" as its prompt, so the intended prompt was left as an argument and ignored.\n`,
+          );
+          process.exit(2);
+        }
+      } else if (arg === '--print=' || arg === '-p=' || arg === '--prompt=') {
+        process.stdout.write(
+          `${JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: '',
+              status: 'ERROR',
+              response: '',
+              error: 'Error: empty prompt. Usage: agy --print "your prompt here"',
+              finished_reason: 'error',
+            },
+          })}\n`,
+        );
+        process.stderr.write('error: Error: empty prompt. Usage: agy --print "your prompt here"\n');
+        process.exit(1);
+      }
+    }
+
     await writeSplitUtf8(
       [
-        JSON.stringify({ type: 'system', subtype: 'init' }),
-        JSON.stringify({ type: 'reasoning_delta', text: 'thinking...' }),
-        JSON.stringify({ type: 'text_delta', text: 'Xin chào ' }),
-        JSON.stringify({ type: 'text_delta', text: 'từ agy!' }),
         JSON.stringify({
-          type: 'assistant',
-          message: { content: [{ type: 'text', text: 'Xin chào từ agy!' }] },
+          event: 'init',
+          conversation_id: 'conv-agy-1',
+          init: { cwd: process.cwd(), tools: [], permission_mode: 'request-review' },
         }),
         JSON.stringify({
-          type: 'result',
-          result: 'Xin chào từ agy!',
-          usage: { input_tokens: 12, output_tokens: 8 },
+          event: 'step_update',
+          step_update: {
+            conversation_id: 'conv-agy-1',
+            step_index: 0,
+            state: 'DONE',
+            step_type: 'user_input',
+          },
+        }),
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: 'conv-agy-1',
+            step_index: 1,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            thinking_delta: 'thinking...',
+          },
+        }),
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: 'conv-agy-1',
+            step_index: 1,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: 'Xin chào ',
+          },
+        }),
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: 'conv-agy-1',
+            step_index: 1,
+            state: 'DONE',
+            step_type: 'agent_response',
+            text_delta: 'từ agy!',
+            duration_seconds: 1.2,
+            usage: {
+              input_tokens: 12,
+              output_tokens: 8,
+              thinking_tokens: 3,
+              cache_read_tokens: 0,
+              total_tokens: 20,
+            },
+          },
+        }),
+        JSON.stringify({
+          event: 'result',
+          result: {
+            conversation_id: 'conv-agy-1',
+            status: 'SUCCESS',
+            response: 'Xin chào từ agy!',
+            duration_seconds: 1.5,
+            num_turns: 1,
+            usage: {
+              input_tokens: 12,
+              output_tokens: 8,
+              thinking_tokens: 3,
+              cache_read_tokens: 0,
+              total_tokens: 20,
+            },
+          },
         }),
       ],
       splitUtf8,

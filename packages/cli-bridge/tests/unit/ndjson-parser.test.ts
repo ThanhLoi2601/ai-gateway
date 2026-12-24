@@ -22,7 +22,136 @@ function feedSplit(
 }
 
 describe('NdjsonStreamParser & 5 driver mappers', () => {
-  it('parses agy stream-json split across UTF-8 bytes without duplicating summary text', () => {
+  it('parses live agy stream-json event envelope (init, step_update, result) without duplication', () => {
+    const raw = [
+      JSON.stringify({
+        event: 'init',
+        conversation_id: 'conv-1',
+        init: {
+          model: 'gemini-4-neon-low',
+          cwd: '/tmp/isolated',
+          permission_mode: 'request-review',
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'conv-1',
+          step_index: 0,
+          state: 'DONE',
+          step_type: 'user_input',
+          text_delta: 'ignored user echo',
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'conv-1',
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          thinking_delta: 'suy nghĩ',
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'conv-1',
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: 'Xin chào ',
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'conv-1',
+          step_index: 1,
+          state: 'DONE',
+          step_type: 'agent_response',
+          text_delta: 'thế giới!\n',
+          usage: {
+            input_tokens: 14532,
+            output_tokens: 42,
+            thinking_tokens: 39,
+            cache_read_tokens: 0,
+            total_tokens: 14574,
+          },
+        },
+      }),
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'conv-1',
+          status: 'SUCCESS',
+          response: 'Xin chào thế giới!\n',
+          num_turns: 1,
+          usage: {
+            input_tokens: 14532,
+            output_tokens: 42,
+            thinking_tokens: 39,
+            cache_read_tokens: 0,
+            total_tokens: 14574,
+          },
+        },
+      }),
+    ].join('\n');
+
+    const parser = new NdjsonStreamParser(agyDriver, 'auto');
+    const events = feedSplit(parser, raw, 3);
+    const text = events
+      .filter((e) => e.type === 'text_delta')
+      .map((e) => e.text)
+      .join('');
+    const reasoning = events
+      .filter((e) => e.type === 'reasoning_delta')
+      .map((e) => e.text)
+      .join('');
+
+    expect(text).toBe('Xin chào thế giới!\n');
+    expect(reasoning).toBe('suy nghĩ');
+    expect(parser.getState().inputTokens).toBe(14532);
+    expect(parser.getState().outputTokens).toBe(42);
+  });
+
+  it('parses live agy result-only fallback and error result envelopes', () => {
+    const fallbackRaw = JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: 'conv-2',
+        status: 'SUCCESS',
+        response: 'PONG',
+        usage: { input_tokens: 100, output_tokens: 2 },
+      },
+    });
+    const fallbackParser = new NdjsonStreamParser(agyDriver, 'auto');
+    const fallbackEvents = feedSplit(fallbackParser, fallbackRaw, 7);
+    expect(
+      fallbackEvents
+        .filter((e) => e.type === 'text_delta')
+        .map((e) => e.text)
+        .join(''),
+    ).toBe('PONG');
+    expect(fallbackParser.getState().inputTokens).toBe(100);
+    expect(fallbackParser.getState().outputTokens).toBe(2);
+
+    const errRaw = JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: '',
+        status: 'ERROR',
+        response: '',
+        error: 'invalid model selection',
+        finished_reason: 'error',
+      },
+    });
+    const errParser = new NdjsonStreamParser(agyDriver, 'auto');
+    const errEvents = feedSplit(errParser, errRaw, 5);
+    expect(errEvents).toEqual([{ type: 'error', message: 'invalid model selection' }]);
+  });
+
+  it('parses legacy agy type-based stream-json split across UTF-8 bytes without duplicating summary text', () => {
     const raw = [
       JSON.stringify({ type: 'system', subtype: 'init' }),
       JSON.stringify({ type: 'reasoning_delta', text: 'suy nghĩ' }),

@@ -10,6 +10,7 @@ import {
 import {
   type FormEvent,
   type KeyboardEvent,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -17,6 +18,7 @@ import {
   useState,
 } from 'react';
 import { Badge } from '../components/Badge';
+import { MarkdownContent } from '../components/MarkdownContent';
 import { ApiError, listAliases, listProviders } from '../lib/api';
 import { formatCompactNumber, formatMs, formatUsd } from '../lib/format';
 import { streamPlaygroundChat } from '../lib/sse';
@@ -34,6 +36,115 @@ interface TranscriptMessage {
 }
 
 const CUSTOM_MODEL_VALUE = '__custom__';
+
+interface TranscriptItemProps {
+  msg: TranscriptMessage;
+  reasoningOpen: boolean;
+  onToggleReasoning: (msgId: string) => void;
+}
+
+const TranscriptItem = memo(function TranscriptItem({
+  msg,
+  reasoningOpen,
+  onToggleReasoning,
+}: TranscriptItemProps) {
+  if (msg.role === 'user') {
+    return (
+      <div className="flex justify-end">
+        <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-xl bg-[#1d4ed8] px-4 py-2.5 text-sm leading-relaxed text-white">
+          {msg.content}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-w-0 space-y-2">
+      <div className="min-w-0 rounded-xl border border-[#e2e6ee] bg-[#f7f8fa] px-4 py-3">
+        {msg.reasoning ? (
+          <div className="mb-2.5 min-w-0 overflow-hidden rounded-lg border border-[#e2e6ee] bg-white">
+            <button
+              type="button"
+              onClick={() => onToggleReasoning(msg.id)}
+              aria-expanded={reasoningOpen}
+              className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-xs font-medium text-[#4b5563] hover:text-[#111827]"
+            >
+              {reasoningOpen ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+              )}
+              Reasoning
+            </button>
+            {reasoningOpen ? (
+              <div className="min-w-0 border-t border-[#e2e6ee] px-3 py-2">
+                <MarkdownContent content={msg.reasoning} compact />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {msg.content ? (
+          <MarkdownContent content={msg.content} />
+        ) : msg.streaming ? (
+          <div className="text-sm text-[#6b7280]">Waiting for first token...</div>
+        ) : msg.aborted ? (
+          <div className="text-sm text-[#6b7280]">Generation stopped.</div>
+        ) : null}
+
+        {msg.error ? (
+          <div className="mt-2 flex items-start gap-2 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#b91c1c]">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span>{msg.error}</span>
+          </div>
+        ) : null}
+
+        {msg.aborted && msg.content ? (
+          <div className="mt-2">
+            <Badge variant="warning">Stopped</Badge>
+          </div>
+        ) : null}
+      </div>
+
+      {msg.meta ? (
+        <div className="tabular-nums-strict flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[11px] text-[#4b5563]">
+          <span>
+            Provider:{' '}
+            <span className="font-mono-code font-medium text-[#111827]">{msg.meta.provider}</span>
+          </span>
+          <span>
+            Model:{' '}
+            <span className="font-mono-code font-medium text-[#111827]">
+              {msg.meta.resolvedModel}
+            </span>
+          </span>
+          <span>
+            Fallbacks:{' '}
+            <span
+              className={`font-medium ${
+                msg.meta.fallbackCount > 0 ? 'text-[#b45309]' : 'text-[#111827]'
+              }`}
+            >
+              {msg.meta.fallbackCount}
+            </span>
+          </span>
+          <span>TTFT: {formatMs(msg.meta.ttftMs)}</span>
+          <span>Total: {formatMs(msg.meta.latencyMs)}</span>
+          {msg.meta.usage ? (
+            <span>
+              Tokens: {formatCompactNumber(msg.meta.usage.inputTokens ?? 0)} in /{' '}
+              {formatCompactNumber(msg.meta.usage.outputTokens ?? 0)} out
+              {(msg.meta.usage.cacheReadTokens ?? 0) > 0
+                ? ` / ${formatCompactNumber(msg.meta.usage.cacheReadTokens ?? 0)} cache`
+                : ''}
+            </span>
+          ) : null}
+          <span className="font-medium text-[#111827]">{formatUsd(msg.meta.costUsd)}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+});
 
 export function PlaygroundPage() {
   const [aliases, setAliases] = useState<AliasItem[]>([]);
@@ -54,7 +165,9 @@ export function PlaygroundPage() {
   const [openReasoningIds, setOpenReasoningIds] = useState<Record<string, boolean>>({});
 
   const abortRef = useRef<AbortController | null>(null);
-  const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef(true);
+  const prevMessageCountRef = useRef(0);
   const idCounterRef = useRef(0);
 
   const nextId = useCallback((prefix: string): string => {
@@ -103,9 +216,30 @@ export function PlaygroundPage() {
     };
   }, []);
 
+  const handleTranscriptScroll = useCallback(() => {
+    const el = transcriptScrollRef.current;
+    if (!el) {
+      return;
+    }
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    shouldAutoScrollRef.current = distanceFromBottom < 80;
+  }, []);
+
   useEffect(() => {
-    if (messages.length > 0) {
-      scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    const countIncreased = messages.length > prevMessageCountRef.current;
+    prevMessageCountRef.current = messages.length;
+    if (messages.length === 0) {
+      shouldAutoScrollRef.current = true;
+      return;
+    }
+    if (countIncreased) {
+      shouldAutoScrollRef.current = true;
+    }
+    if (shouldAutoScrollRef.current) {
+      const el = transcriptScrollRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
     }
   }, [messages]);
 
@@ -113,12 +247,12 @@ export function PlaygroundPage() {
     return selectedModel === CUSTOM_MODEL_VALUE ? customModel.trim() : selectedModel;
   }, [selectedModel, customModel]);
 
-  const toggleReasoning = (msgId: string) => {
+  const toggleReasoning = useCallback((msgId: string) => {
     setOpenReasoningIds((prev) => ({
       ...prev,
       [msgId]: !prev[msgId],
     }));
-  };
+  }, []);
 
   const handleStop = useCallback(() => {
     abortRef.current?.abort();
@@ -310,7 +444,11 @@ export function PlaygroundPage() {
           </button>
         </div>
 
-        <div className="min-h-[240px] flex-1 overflow-y-auto px-5 py-5 lg:min-h-0">
+        <div
+          ref={transcriptScrollRef}
+          onScroll={handleTranscriptScroll}
+          className="min-h-[240px] flex-1 overflow-y-auto px-5 py-5 lg:min-h-0"
+        >
           {messages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center text-center">
               <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#e2e6ee] bg-[#f7f8fa] text-[#4b5563]">
@@ -324,111 +462,14 @@ export function PlaygroundPage() {
             </div>
           ) : (
             <div className="mx-auto max-w-3xl space-y-5">
-              {messages.map((msg) => {
-                if (msg.role === 'user') {
-                  return (
-                    <div key={msg.id} className="flex justify-end">
-                      <div className="max-w-[82%] whitespace-pre-wrap break-words rounded-xl bg-[#1d4ed8] px-4 py-2.5 text-sm leading-relaxed text-white">
-                        {msg.content}
-                      </div>
-                    </div>
-                  );
-                }
-
-                const reasoningOpen = openReasoningIds[msg.id] ?? false;
-                return (
-                  <div key={msg.id} className="space-y-2">
-                    <div className="rounded-xl border border-[#e2e6ee] bg-[#f7f8fa] px-4 py-3">
-                      {msg.reasoning ? (
-                        <div className="mb-2.5 rounded-lg border border-[#e2e6ee] bg-white">
-                          <button
-                            type="button"
-                            onClick={() => toggleReasoning(msg.id)}
-                            className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-xs font-medium text-[#4b5563] hover:text-[#111827]"
-                          >
-                            {reasoningOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5" />
-                            )}
-                            Reasoning
-                          </button>
-                          {reasoningOpen ? (
-                            <div className="whitespace-pre-wrap break-words border-t border-[#e2e6ee] px-3 py-2 text-xs leading-relaxed text-[#4b5563]">
-                              {msg.reasoning}
-                            </div>
-                          ) : null}
-                        </div>
-                      ) : null}
-
-                      {msg.content ? (
-                        <div className="whitespace-pre-wrap break-words text-sm leading-relaxed text-[#111827]">
-                          {msg.content}
-                        </div>
-                      ) : msg.streaming ? (
-                        <div className="text-sm text-[#6b7280]">Waiting for first token...</div>
-                      ) : msg.aborted ? (
-                        <div className="text-sm text-[#6b7280]">Generation stopped.</div>
-                      ) : null}
-
-                      {msg.error ? (
-                        <div className="mt-2 flex items-start gap-2 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#b91c1c]">
-                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                          <span>{msg.error}</span>
-                        </div>
-                      ) : null}
-
-                      {msg.aborted && msg.content ? (
-                        <div className="mt-2">
-                          <Badge variant="warning">Stopped</Badge>
-                        </div>
-                      ) : null}
-                    </div>
-
-                    {msg.meta ? (
-                      <div className="tabular-nums-strict flex flex-wrap items-center gap-x-4 gap-y-1 px-1 text-[11px] text-[#4b5563]">
-                        <span>
-                          Provider:{' '}
-                          <span className="font-mono-code font-medium text-[#111827]">
-                            {msg.meta.provider}
-                          </span>
-                        </span>
-                        <span>
-                          Model:{' '}
-                          <span className="font-mono-code font-medium text-[#111827]">
-                            {msg.meta.resolvedModel}
-                          </span>
-                        </span>
-                        <span>
-                          Fallbacks:{' '}
-                          <span
-                            className={`font-medium ${
-                              msg.meta.fallbackCount > 0 ? 'text-[#b45309]' : 'text-[#111827]'
-                            }`}
-                          >
-                            {msg.meta.fallbackCount}
-                          </span>
-                        </span>
-                        <span>TTFT: {formatMs(msg.meta.ttftMs)}</span>
-                        <span>Total: {formatMs(msg.meta.latencyMs)}</span>
-                        {msg.meta.usage ? (
-                          <span>
-                            Tokens: {formatCompactNumber(msg.meta.usage.inputTokens ?? 0)} in /{' '}
-                            {formatCompactNumber(msg.meta.usage.outputTokens ?? 0)} out
-                            {(msg.meta.usage.cacheReadTokens ?? 0) > 0
-                              ? ` / ${formatCompactNumber(msg.meta.usage.cacheReadTokens ?? 0)} cache`
-                              : ''}
-                          </span>
-                        ) : null}
-                        <span className="font-medium text-[#111827]">
-                          {formatUsd(msg.meta.costUsd)}
-                        </span>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-              <div ref={scrollEndRef} />
+              {messages.map((msg) => (
+                <TranscriptItem
+                  key={msg.id}
+                  msg={msg}
+                  reasoningOpen={openReasoningIds[msg.id] ?? false}
+                  onToggleReasoning={toggleReasoning}
+                />
+              ))}
             </div>
           )}
         </div>

@@ -1,0 +1,269 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  MAX_STDERR_BYTES,
+  appendCappedBuffer,
+  buildSubprocessEnv,
+  prepareSpawnCommand,
+  runCliProcess,
+  validateModelId,
+} from '../../src/core/process-runner.js';
+import { redactSecrets } from '../../src/core/types.js';
+import { agyDriver } from '../../src/drivers/agy.js';
+import { claudeDriver } from '../../src/drivers/claude.js';
+import { codexDriver } from '../../src/drivers/codex.js';
+import { geminiDriver } from '../../src/drivers/gemini.js';
+import { opencodeDriver } from '../../src/drivers/opencode.js';
+
+const FAKE_CLI_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../fixtures/fake-cli.mjs',
+);
+
+describe('security, driver args & process runner', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('validates model IDs and rejects option or shell injection attempts', () => {
+    expect(validateModelId('gemini-2.5-pro')).toBe('gemini-2.5-pro');
+    expect(validateModelId('anthropic/claude-sonnet-4-5')).toBe('anthropic/claude-sonnet-4-5');
+    expect(validateModelId('gpt-5:2026.1')).toBe('gpt-5:2026.1');
+
+    expect(() => validateModelId('--model=-x')).toThrow();
+    expect(() => validateModelId('-rf')).toThrow();
+    expect(() => validateModelId('foo; rm -rf /')).toThrow();
+    expect(() => validateModelId('foo && whoami')).toThrow();
+    expect(() => validateModelId('')).toThrow();
+  });
+
+  it('builds safe non-interactive flags for all 5 drivers without putting prompt in args', () => {
+    const baseOpts = {
+      model: 'test-model',
+      timeoutMs: 90000,
+      requestId: 'req-1',
+      signal: new AbortController().signal,
+      prompt: 'SUPER_SECRET_PROMPT_TEXT',
+      config: {
+        enabled: true,
+        binaryPath: 'cli',
+        defaultModel: '',
+        extraArgs: [],
+        timeoutMs: 90000,
+        outputMode: 'auto' as const,
+        effort: 'medium' as const,
+      },
+    };
+
+    const agyArgs = agyDriver.buildArgs(baseOpts);
+    expect(agyArgs).toContain('--sandbox');
+    expect(agyArgs).toContain('--mode');
+    expect(agyArgs).toContain('plan');
+    expect(agyArgs).toContain('--print-timeout');
+    expect(agyArgs).toContain('90s');
+    expect(agyArgs).toContain('--effort');
+    expect(agyArgs).toContain('medium');
+    expect(agyArgs.join(' ')).not.toContain('SUPER_SECRET_PROMPT_TEXT');
+
+    const claudeArgs = claudeDriver.buildArgs(baseOpts);
+    expect(claudeArgs).toContain('--tools');
+    expect(claudeArgs).toContain('');
+    expect(claudeArgs).toContain('--permission-mode');
+    expect(claudeArgs).toContain('plan');
+    expect(claudeArgs).toContain('--no-session-persistence');
+    expect(claudeArgs.join(' ')).not.toContain('SUPER_SECRET_PROMPT_TEXT');
+
+    const geminiArgs = geminiDriver.buildArgs(baseOpts);
+    expect(geminiArgs).toContain('--sandbox');
+    expect(geminiArgs).not.toContain('--yolo');
+    expect(geminiArgs.join(' ')).not.toContain('SUPER_SECRET_PROMPT_TEXT');
+
+    const codexArgs = codexDriver.buildArgs(baseOpts);
+    expect(codexArgs).toContain('--sandbox');
+    expect(codexArgs).toContain('read-only');
+    expect(codexArgs[codexArgs.length - 1]).toBe('-');
+    expect(codexArgs.join(' ')).not.toContain('SUPER_SECRET_PROMPT_TEXT');
+
+    const opencodeArgs = opencodeDriver.buildArgs(baseOpts);
+    expect(opencodeArgs).toEqual(['run', '--format', 'json', '-m', 'test-model']);
+    expect(opencodeDriver.buildEnv?.(baseOpts)).toMatchObject({
+      OPENCODE_PERMISSION: '{"edit":"deny","bash":"deny","write":"deny"}',
+    });
+  });
+
+  it('always uses shell:false and safely resolves Windows .cmd shims to node.exe', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-shim-'));
+    tempDirs.push(dir);
+
+    const entryJs = path.join(dir, 'node_modules', 'pkg', 'bin.js');
+    const shimDir = path.join(dir, 'node_modules', 'pkg');
+    rmSync(shimDir, { recursive: true, force: true });
+    // Create JS entry so extractNodeEntryFromCmdShim verifies it exists.
+    const binDir = path.join(dir, 'bin');
+    const scriptPath = path.join(dir, 'entry.mjs');
+    writeFileSync(scriptPath, 'console.log("ok");', 'utf8');
+    const shimPath = path.join(binDir, 'tool.cmd');
+
+    const resolved = prepareSpawnCommand(shimPath, ['-m', 'gemini-2.5-flash'], {
+      platform: 'win32',
+      nodeExecPath: 'C:\\node\\node.exe',
+      readShim: () => `"%~dp0\\..\\entry.mjs" %*`,
+    });
+    expect(resolved).toEqual({
+      command: 'C:\\node\\node.exe',
+      args: [scriptPath, '-m', 'gemini-2.5-flash'],
+      shell: false,
+    });
+    expect(entryJs).toBeTruthy();
+
+    // Non-JS .cmd fallback rejects unsafe args.
+    expect(() =>
+      prepareSpawnCommand(shimPath, ['-m', 'bad;whoami'], {
+        platform: 'win32',
+        readShim: () => '@echo off\nreal.exe %*',
+      }),
+    ).toThrow(/Unsafe argument rejected/);
+
+    // Non-JS .cmd fallback allows safe args including empty string '' (for claude/gemini).
+    const fallback = prepareSpawnCommand(shimPath, ['--tools', '', '-m', 'sonnet'], {
+      platform: 'win32',
+      env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      readShim: () => '@echo off\nreal.exe %*',
+    });
+    expect(fallback.shell).toBe(false);
+    expect(fallback.command).toBe('C:\\Windows\\System32\\cmd.exe');
+    expect(fallback.windowsVerbatimArguments).toBe(true);
+    expect(fallback.args[0]).toBe('/d');
+    expect(fallback.args[1]).toBe('/s');
+    expect(fallback.args[2]).toBe('/c');
+  });
+
+  it('strips bridge/gateway secrets from subprocess environment', () => {
+    const filtered = buildSubprocessEnv({
+      PATH: '/usr/bin',
+      CLI_BRIDGE_API_KEY: 'top-secret-bridge-key',
+      CLI_BRIDGE_MAX_CONCURRENCY: '3',
+      ADMIN_MASTER_KEY: 'top-secret-admin-key',
+      ENCRYPTION_MASTER_KEY: 'top-secret-enc-key',
+      USERPROFILE: 'C:\\Users\\demo',
+    });
+
+    expect(filtered.PATH).toBe('/usr/bin');
+    expect(filtered.USERPROFILE).toBe('C:\\Users\\demo');
+    expect(filtered.CLI_BRIDGE_API_KEY).toBeUndefined();
+    expect(filtered.CLI_BRIDGE_MAX_CONCURRENCY).toBeUndefined();
+    expect(filtered.ADMIN_MASTER_KEY).toBeUndefined();
+    expect(filtered.ENCRYPTION_MASTER_KEY).toBeUndefined();
+  });
+
+  it('runs fake-cli inside an isolated empty cwd, strips secrets, and deletes cwd after completion', async () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), 'cli-bridge-root-'));
+    tempDirs.push(tempRoot);
+
+    const handle = await runCliProcess({
+      binaryPath: FAKE_CLI_PATH,
+      args: ['--print'],
+      prompt: 'stdin prompt check',
+      requestId: 'inspect-req',
+      timeoutMs: 10000,
+      signal: new AbortController().signal,
+      tempRootDir: tempRoot,
+      baseEnv: {
+        ...process.env,
+        FAKE_CLI_MODE: 'inspect',
+        CLI_BRIDGE_API_KEY: 'should-be-stripped-secret',
+        ADMIN_MASTER_KEY: 'admin-secret',
+        ENCRYPTION_MASTER_KEY: 'enc-secret',
+      },
+      envOverrides: {
+        OPENCODE_PERMISSION: '{"edit":"deny","bash":"deny","write":"deny"}',
+      },
+    });
+
+    expect(handle.cwd).not.toBe(process.cwd());
+    expect(handle.cwd.startsWith(tempRoot)).toBe(true);
+
+    const chunks: Buffer[] = [];
+    for await (const chunk of handle.stdout) {
+      chunks.push(chunk);
+    }
+    const result = await handle.done;
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(handle.cwd)).toBe(false);
+
+    const line = JSON.parse(Buffer.concat(chunks).toString('utf8').trim()) as {
+      text: string;
+    };
+    const inspect = JSON.parse(line.text) as {
+      cwd: string;
+      stdin: string;
+      envCheck: {
+        hasCliBridgeApiKey: boolean;
+        hasAdminMasterKey: boolean;
+        hasEncryptionMasterKey: boolean;
+        hasOpencodePermission: string | null;
+      };
+    };
+    expect(path.resolve(inspect.cwd)).toBe(path.resolve(handle.cwd));
+    expect(inspect.stdin).toBe('stdin prompt check');
+    expect(inspect.envCheck.hasCliBridgeApiKey).toBe(false);
+    expect(inspect.envCheck.hasAdminMasterKey).toBe(false);
+    expect(inspect.envCheck.hasEncryptionMasterKey).toBe(false);
+    expect(inspect.envCheck.hasOpencodePermission).toBe(
+      '{"edit":"deny","bash":"deny","write":"deny"}',
+    );
+  });
+
+  it('caps stderr buffer at 16 KB and redacts secrets', () => {
+    let buf: Buffer = Buffer.alloc(0);
+    buf = appendCappedBuffer(buf, Buffer.alloc(20 * 1024, 'A'), MAX_STDERR_BYTES);
+    buf = appendCappedBuffer(buf, Buffer.from('\nBearer my-secret-token'), MAX_STDERR_BYTES);
+    expect(buf.length).toBe(MAX_STDERR_BYTES);
+    const redacted = redactSecrets(buf.toString('utf8'), ['extra-key-999']);
+    expect(redacted).not.toContain('my-secret-token');
+    expect(redacted).toContain('Bearer [REDACTED]');
+    expect(redactSecrets('failed with extra-key-999', ['extra-key-999'])).toBe(
+      'failed with [REDACTED]',
+    );
+  });
+
+  it('cleans up isolated cwd even when CLI exits non-zero', async () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), 'cli-bridge-err-'));
+    tempDirs.push(tempRoot);
+
+    const handle = await runCliProcess({
+      binaryPath: FAKE_CLI_PATH,
+      args: [],
+      prompt: 'hi',
+      requestId: 'err-req',
+      timeoutMs: 10000,
+      signal: new AbortController().signal,
+      tempRootDir: tempRoot,
+      baseEnv: {
+        ...process.env,
+        FAKE_CLI_MODE: 'exit-error',
+        FAKE_CLI_STDERR: 'Authorization: Bearer topsecret123 failed',
+        CLI_BRIDGE_API_KEY: 'my-bridge-secret-value',
+      },
+    });
+
+    for await (const _chunk of handle.stdout) {
+      // drain
+    }
+    const result = await handle.done;
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).not.toContain('topsecret123');
+    expect(result.stderr).toContain('[REDACTED]');
+    expect(existsSync(handle.cwd)).toBe(false);
+  });
+});

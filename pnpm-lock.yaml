@@ -52,6 +52,34 @@ importers:
         specifier: ^3.2.7
         version: 3.2.7(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.16)(yaml@2.9.1)
 
+  packages/cli-bridge:
+    dependencies:
+      '@hono/node-server':
+        specifier: ^1.19.20
+        version: 1.19.20(hono@4.13.27)
+      hono:
+        specifier: ^4.13.27
+        version: 4.13.27
+      yaml:
+        specifier: ^2.8.0
+        version: 2.9.1
+      zod:
+        specifier: ^3.25.76
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.20.0
+        version: 22.20.8
+      tsx:
+        specifier: ^4.21.0
+        version: 4.23.16
+      typescript:
+        specifier: ^5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: ^3.2.7
+        version: 3.2.7(@types/node@22.20.8)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.16)(yaml@2.9.1)
+
   web:
     dependencies:
       lucide-react:

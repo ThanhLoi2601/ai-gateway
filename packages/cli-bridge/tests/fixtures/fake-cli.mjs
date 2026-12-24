@@ -1,0 +1,241 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+
+const args = process.argv.slice(2);
+
+if (args.includes('--version')) {
+  const version = process.env.FAKE_CLI_VERSION || 'fake-cli 1.2.3';
+  process.stdout.write(`${version}\n`);
+  process.exit(0);
+}
+
+if (args[0] === 'models') {
+  process.stderr.write('Fetching available models...\n');
+  process.stdout.write(
+    'Fetching available models...\ngemini-2.5-pro\tGemini 2.5 Pro\nclaude-sonnet-4-5\tClaude Sonnet 4.5\n',
+  );
+  process.exit(0);
+}
+
+async function readStdin() {
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8'));
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function writeSplitUtf8(lines, splitChunks) {
+  const payload = Buffer.from(`${lines.join('\n')}\n`, 'utf8');
+  if (!splitChunks) {
+    process.stdout.write(payload);
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let offset = 0;
+    const step = () => {
+      if (offset >= payload.length) {
+        resolve();
+        return;
+      }
+      // Deliberately split inside lines and multibyte UTF-8 characters without
+      // hitting Windows' ~15.6ms setTimeout timer quantum per 3-byte chunk.
+      const size = Math.min(3, payload.length - offset);
+      process.stdout.write(payload.subarray(offset, offset + size));
+      offset += size;
+      setImmediate(step);
+    };
+    step();
+  });
+}
+
+async function main() {
+  const mode = process.env.FAKE_CLI_MODE || 'agy-ndjson';
+  const splitUtf8 = process.env.FAKE_CLI_SPLIT_UTF8 === '1';
+
+  if (mode === 'spawn-child-hang') {
+    const child = spawn(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 30000);'],
+      { stdio: 'ignore' },
+    );
+    if (process.env.FAKE_CLI_PID_FILE) {
+      writeFileSync(
+        process.env.FAKE_CLI_PID_FILE,
+        JSON.stringify({ parentPid: process.pid, childPid: child.pid }),
+        'utf8',
+      );
+    }
+    process.stdout.write(`${JSON.stringify({ type: 'text_delta', text: 'started' })}\n`);
+    await new Promise((resolve) => setTimeout(resolve, 30000));
+    return;
+  }
+
+  const stdinText = await readStdin();
+
+  if (mode === 'slow') {
+    const delayMs = Number(process.env.FAKE_CLI_DELAY_MS || '400');
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    process.stdout.write(
+      `${JSON.stringify({ type: 'text_delta', text: 'slow-ok' })}\n${JSON.stringify({ type: 'result', usage: { input_tokens: 10, output_tokens: 4 } })}\n`,
+    );
+    return;
+  }
+
+  if (mode === 'exit-error') {
+    const stderrText = process.env.FAKE_CLI_STDERR || 'boom failure';
+    const exitCode = Number(process.env.FAKE_CLI_EXIT_CODE || '1');
+    process.stderr.write(stderrText);
+    process.exit(exitCode);
+  }
+
+  if (mode === 'post-first-byte-error') {
+    process.stdout.write(`${JSON.stringify({ type: 'text_delta', text: 'partial-' })}\n`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    process.stderr.write(process.env.FAKE_CLI_STDERR || 'mid-stream crash');
+    process.exit(1);
+  }
+
+  if (mode === 'inspect') {
+    const info = {
+      cwd: process.cwd(),
+      argv: args,
+      stdin: stdinText,
+      envCheck: {
+        hasCliBridgeApiKey: 'CLI_BRIDGE_API_KEY' in process.env,
+        hasAdminMasterKey: 'ADMIN_MASTER_KEY' in process.env,
+        hasEncryptionMasterKey: 'ENCRYPTION_MASTER_KEY' in process.env,
+        hasOpencodePermission: process.env.OPENCODE_PERMISSION ?? null,
+      },
+    };
+    process.stdout.write(`${JSON.stringify({ type: 'text_delta', text: JSON.stringify(info) })}\n`);
+    return;
+  }
+
+  if (mode === 'plain-text') {
+    await writeSplitUtf8(['Xin chào', 'Dòng thứ hai: 42'], splitUtf8);
+    return;
+  }
+
+  if (mode === 'agy-ndjson') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({ type: 'system', subtype: 'init' }),
+        JSON.stringify({ type: 'reasoning_delta', text: 'thinking...' }),
+        JSON.stringify({ type: 'text_delta', text: 'Xin chào ' }),
+        JSON.stringify({ type: 'text_delta', text: 'từ agy!' }),
+        JSON.stringify({
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'Xin chào từ agy!' }] },
+        }),
+        JSON.stringify({
+          type: 'result',
+          result: 'Xin chào từ agy!',
+          usage: { input_tokens: 12, output_tokens: 8 },
+        }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'claude-ndjson') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({ type: 'system', subtype: 'init' }),
+        JSON.stringify({
+          type: 'stream_event',
+          event: { type: 'message_start', message: { usage: { input_tokens: 15 } } },
+        }),
+        JSON.stringify({
+          type: 'stream_event',
+          event: {
+            type: 'content_block_delta',
+            delta: { type: 'text_delta', text: 'Hello ' },
+          },
+        }),
+        JSON.stringify({
+          type: 'stream_event',
+          event: {
+            type: 'content_block_delta',
+            delta: { type: 'text_delta', text: 'Claude!' },
+          },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'Hello Claude!' }] },
+        }),
+        JSON.stringify({
+          type: 'result',
+          usage: { input_tokens: 15, output_tokens: 6 },
+        }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'gemini-ndjson') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({ type: 'init', model: 'gemini-2.5-flash' }),
+        JSON.stringify({ type: 'message', role: 'user', content: 'ignored prompt echo' }),
+        JSON.stringify({ type: 'message', role: 'assistant', delta: true, content: 'Chào ' }),
+        JSON.stringify({ type: 'message', role: 'assistant', delta: true, content: 'Gemini!' }),
+        JSON.stringify({
+          type: 'result',
+          status: 'success',
+          response: 'Chào Gemini!',
+          stats: { input_tokens: 11, output_tokens: 5 },
+        }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'codex-ndjson') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({ type: 'thread.started', thread_id: 'thr_1' }),
+        JSON.stringify({ type: 'item.delta', delta: 'Codex ' }),
+        JSON.stringify({ type: 'item.delta', delta: 'reply' }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'agent_message', text: 'Codex reply' },
+        }),
+        JSON.stringify({
+          type: 'turn.completed',
+          usage: { input_tokens: 14, output_tokens: 7 },
+        }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'opencode-ndjson') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({ type: 'step_start' }),
+        JSON.stringify({ type: 'text', part: { text: 'OpenCode ' } }),
+        JSON.stringify({ type: 'text', part: { text: 'OK' } }),
+        JSON.stringify({
+          type: 'step_finish',
+          part: { tokens: { input: 9, output: 4 } },
+        }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  process.stderr.write(`Unknown FAKE_CLI_MODE: ${mode}\n`);
+  process.exit(2);
+}
+
+main().catch((error) => {
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.exit(1);
+});

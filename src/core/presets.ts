@@ -82,6 +82,14 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     supportsStreamIncludeUsage: false,
     note: 'Connect to an external Anthropic-compatible proxy or bridge running on the host.',
   },
+  {
+    id: 'host-cli-bridge',
+    displayName: 'Host CLI Bridge (agy / claude / gemini / codex / opencode)',
+    type: 'openai_compat',
+    baseUrl: 'http://127.0.0.1:8790/v1',
+    supportsStreamIncludeUsage: true,
+    note: 'Connect to packages/cli-bridge running on your host. Use http://host.docker.internal:8790/v1 when ai-gateway runs inside Docker.',
+  },
 ];
 
 export function getProviderPreset(id: string): ProviderPreset | undefined {

@@ -176,14 +176,19 @@ describe('PR 5 dynamic Admin APIs, credential probing, logs pagination, and play
     }
   });
 
-  it('returns all 9 required provider presets from GET /admin/presets', async () => {
+  it('returns all 10 required provider presets from GET /admin/presets', async () => {
     const { app } = setup();
     const res = await app.request('/admin/presets', {
       headers: { Authorization: `Bearer ${ADMIN_KEY}` },
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
-      data: Array<{ id: string; type: string; baseUrl: string }>;
+      data: Array<{
+        id: string;
+        type: string;
+        baseUrl: string;
+        supportsStreamIncludeUsage: boolean;
+      }>;
     };
     expect(body.data.map((p) => p.id)).toEqual([
       'anthropic',
@@ -195,7 +200,14 @@ describe('PR 5 dynamic Admin APIs, credential probing, logs pagination, and play
       'ollama-local',
       'external-bridge-openai',
       'external-bridge-anthropic',
+      'host-cli-bridge',
     ]);
+    const bridgePreset = body.data.find((p) => p.id === 'host-cli-bridge');
+    expect(bridgePreset).toMatchObject({
+      type: 'openai_compat',
+      baseUrl: 'http://127.0.0.1:8790/v1',
+      supportsStreamIncludeUsage: true,
+    });
   });
 
   it('supports zero-YAML dynamic CRUD -> live /v1/chat/completions without restart, 409 alias guard, and zero-decrypt GET /credentials', async () => {

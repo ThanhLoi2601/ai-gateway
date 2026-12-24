@@ -6,7 +6,15 @@
     "useIgnoreFile": true
   },
   "files": {
-    "ignore": ["dist/**", "web/dist/**", "drizzle/**", "coverage/**", "node_modules/**", "data/**"]
+    "ignore": [
+      "dist/**",
+      "web/dist/**",
+      "packages/*/dist/**",
+      "drizzle/**",
+      "coverage/**",
+      "node_modules/**",
+      "data/**"
+    ]
   },
   "organizeImports": {
     "enabled": true

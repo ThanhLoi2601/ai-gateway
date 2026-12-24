@@ -1,0 +1,47 @@
+server:
+  host: 127.0.0.1
+  port: 8790
+  maxConcurrency: 3
+  maxQueueSize: 10
+  queueTimeoutMs: 15000
+  requestTimeoutMs: 180000
+  modelCacheTtlMs: 300000
+  healthRefreshMinIntervalMs: 5000
+
+drivers:
+  agy:
+    enabled: true
+    binaryPath: agy # Or absolute path e.g. C:\Users\...\agy.exe
+    defaultModel: "" # Empty = use CLI default model
+    effort: medium # none | low | medium | high | xhigh | max
+    outputMode: auto # auto | ndjson | text
+    extraArgs: []
+    timeoutMs: 180000
+  claude:
+    enabled: true
+    binaryPath: claude
+    defaultModel: ""
+    outputMode: auto
+    extraArgs: []
+    timeoutMs: 180000
+  gemini:
+    enabled: true
+    binaryPath: gemini
+    defaultModel: ""
+    outputMode: auto
+    extraArgs: []
+    timeoutMs: 180000
+  codex:
+    enabled: true
+    binaryPath: codex
+    defaultModel: ""
+    outputMode: auto
+    extraArgs: []
+    timeoutMs: 180000
+  opencode:
+    enabled: true
+    binaryPath: opencode
+    defaultModel: ""
+    outputMode: auto
+    extraArgs: []
+    timeoutMs: 180000

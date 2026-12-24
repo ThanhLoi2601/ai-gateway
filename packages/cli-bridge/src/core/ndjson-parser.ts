@@ -1,0 +1,316 @@
+import {
+  type BridgeStreamEvent,
+  type CliDriver,
+  type DriverParseState,
+  type OutputMode,
+  isRecord,
+} from './types.js';
+
+export interface EstimatedUsage {
+  promptTokens: number;
+  completionTokens: number;
+}
+
+export function estimateHeuristicUsage(promptChars: number, outputChars: number): EstimatedUsage {
+  return {
+    promptTokens: Math.max(0, Math.ceil(promptChars / 4)),
+    completionTokens: Math.max(0, Math.ceil(outputChars / 4)),
+  };
+}
+
+export function createDriverParseState(): DriverParseState {
+  return {
+    emittedDeltaText: false,
+    emittedAssistantText: false,
+    inputTokens: 0,
+    outputTokens: 0,
+  };
+}
+
+export class IncrementalLineDecoder {
+  private readonly decoder = new TextDecoder('utf-8');
+  private buffer = '';
+
+  push(chunk: Uint8Array): string[] {
+    this.buffer += this.decoder.decode(chunk, { stream: true });
+    return this.drainLines();
+  }
+
+  flush(): string[] {
+    this.buffer += this.decoder.decode();
+    const lines = this.drainLines();
+    if (this.buffer.length > 0) {
+      lines.push(this.buffer);
+      this.buffer = '';
+    }
+    return lines;
+  }
+
+  private drainLines(): string[] {
+    const lines: string[] = [];
+    let newlineIndex = this.buffer.indexOf('\n');
+    while (newlineIndex >= 0) {
+      let line = this.buffer.slice(0, newlineIndex);
+      if (line.endsWith('\r')) {
+        line = line.slice(0, -1);
+      }
+      lines.push(line);
+      this.buffer = this.buffer.slice(newlineIndex + 1);
+      newlineIndex = this.buffer.indexOf('\n');
+    }
+    return lines;
+  }
+}
+
+function readFiniteNonNegativeNumber(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return undefined;
+  }
+  return value;
+}
+
+export function extractGenericUsage(
+  obj: Record<string, unknown>,
+): { inputTokens: number; outputTokens: number } | null {
+  const candidates: Array<Record<string, unknown>> = [];
+
+  if (isRecord(obj.usage)) {
+    candidates.push(obj.usage);
+  }
+  if (isRecord(obj.stats)) {
+    candidates.push(obj.stats);
+  }
+  if (isRecord(obj.part) && isRecord(obj.part.tokens)) {
+    candidates.push(obj.part.tokens);
+  }
+  if (isRecord(obj.message) && isRecord(obj.message.usage)) {
+    candidates.push(obj.message.usage);
+  }
+  if (isRecord(obj.event)) {
+    if (isRecord(obj.event.usage)) {
+      candidates.push(obj.event.usage);
+    }
+    if (isRecord(obj.event.message) && isRecord(obj.event.message.usage)) {
+      candidates.push(obj.event.message.usage);
+    }
+  }
+  if (isRecord(obj.tokens)) {
+    candidates.push(obj.tokens);
+  }
+
+  for (const candidate of candidates) {
+    const input =
+      readFiniteNonNegativeNumber(candidate.input_tokens) ??
+      readFiniteNonNegativeNumber(candidate.prompt_tokens) ??
+      readFiniteNonNegativeNumber(candidate.inputTokens) ??
+      readFiniteNonNegativeNumber(candidate.input);
+    const output =
+      readFiniteNonNegativeNumber(candidate.output_tokens) ??
+      readFiniteNonNegativeNumber(candidate.completion_tokens) ??
+      readFiniteNonNegativeNumber(candidate.outputTokens) ??
+      readFiniteNonNegativeNumber(candidate.output);
+
+    if (input !== undefined || output !== undefined) {
+      return {
+        inputTokens: input ?? 0,
+        outputTokens: output ?? 0,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function extractTextFromContentArray(content: unknown): string {
+  if (typeof content === 'string') {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const block of content) {
+    if (isRecord(block) && typeof block.text === 'string' && block.text.length > 0) {
+      if (block.type === undefined || block.type === 'text' || block.type === 'output_text') {
+        parts.push(block.text);
+      }
+    }
+  }
+  return parts.join('');
+}
+
+export function extractReasoningFromContentArray(content: unknown): string {
+  if (!Array.isArray(content)) {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!isRecord(block)) {
+      continue;
+    }
+    if (block.type === 'thinking' && typeof block.thinking === 'string') {
+      parts.push(block.thinking);
+    } else if (block.type === 'reasoning' && typeof block.text === 'string') {
+      parts.push(block.text);
+    }
+  }
+  return parts.join('');
+}
+
+export function recordUsageOnState(
+  state: DriverParseState,
+  usage: { inputTokens: number; outputTokens: number },
+): BridgeStreamEvent {
+  if (usage.inputTokens > state.inputTokens) {
+    state.inputTokens = usage.inputTokens;
+  }
+  if (usage.outputTokens > state.outputTokens) {
+    state.outputTokens = usage.outputTokens;
+  }
+  return {
+    type: 'usage',
+    inputTokens: state.inputTokens,
+    outputTokens: state.outputTokens,
+  };
+}
+
+export function extractErrorMessage(obj: Record<string, unknown>): string | null {
+  if (typeof obj.error === 'string' && obj.error.length > 0) {
+    return obj.error;
+  }
+  if (
+    isRecord(obj.error) &&
+    typeof obj.error.message === 'string' &&
+    obj.error.message.length > 0
+  ) {
+    return obj.error.message;
+  }
+  if (typeof obj.message === 'string' && obj.message.length > 0) {
+    return obj.message;
+  }
+  if (typeof obj.result === 'string' && obj.result.length > 0) {
+    return obj.result;
+  }
+  return null;
+}
+
+export function extractPolymorphicDelta(
+  obj: Record<string, unknown>,
+  state: DriverParseState,
+): BridgeStreamEvent[] {
+  const events: BridgeStreamEvent[] = [];
+
+  if (isRecord(obj.delta)) {
+    if (
+      (obj.delta.type === 'thinking_delta' || obj.delta.type === 'reasoning_delta') &&
+      typeof obj.delta.thinking === 'string' &&
+      obj.delta.thinking.length > 0
+    ) {
+      events.push({ type: 'reasoning_delta', text: obj.delta.thinking });
+    } else if (typeof obj.delta.text === 'string' && obj.delta.text.length > 0) {
+      state.emittedDeltaText = true;
+      events.push({ type: 'text_delta', text: obj.delta.text });
+    }
+  } else if (typeof obj.delta === 'string' && obj.delta.length > 0) {
+    state.emittedDeltaText = true;
+    events.push({ type: 'text_delta', text: obj.delta });
+  } else if (typeof obj.text === 'string' && obj.text.length > 0) {
+    state.emittedDeltaText = true;
+    events.push({ type: 'text_delta', text: obj.text });
+  } else if (typeof obj.content === 'string' && obj.content.length > 0) {
+    state.emittedDeltaText = true;
+    events.push({ type: 'text_delta', text: obj.content });
+  } else if (isRecord(obj.message)) {
+    const contentText = extractTextFromContentArray(obj.message.content);
+    if (contentText.length > 0 && !state.emittedDeltaText && !state.emittedAssistantText) {
+      state.emittedAssistantText = true;
+      events.push({ type: 'text_delta', text: contentText });
+    }
+  }
+
+  const usage = extractGenericUsage(obj);
+  if (usage) {
+    events.push(recordUsageOnState(state, usage));
+  }
+
+  return events.length > 0 ? events : [{ type: 'ignore' }];
+}
+
+export class NdjsonStreamParser {
+  private readonly driver: Pick<CliDriver, 'mapNdjsonEvent'>;
+  private readonly outputMode: OutputMode;
+  private readonly state: DriverParseState = createDriverParseState();
+  private readonly lineDecoder = new IncrementalLineDecoder();
+  private readonly rawTextDecoder = new TextDecoder('utf-8');
+  private emittedPlainTextLine = false;
+
+  constructor(driver: Pick<CliDriver, 'mapNdjsonEvent'>, outputMode: OutputMode = 'auto') {
+    this.driver = driver;
+    this.outputMode = outputMode;
+  }
+
+  push(chunk: Uint8Array): BridgeStreamEvent[] {
+    if (this.outputMode === 'text') {
+      const text = this.rawTextDecoder.decode(chunk, { stream: true });
+      return text.length > 0 ? [{ type: 'text_delta', text }] : [];
+    }
+    const lines = this.lineDecoder.push(chunk);
+    return this.processLines(lines);
+  }
+
+  flush(): BridgeStreamEvent[] {
+    if (this.outputMode === 'text') {
+      const text = this.rawTextDecoder.decode();
+      return text.length > 0 ? [{ type: 'text_delta', text }] : [];
+    }
+    const lines = this.lineDecoder.flush();
+    return this.processLines(lines);
+  }
+
+  getState(): DriverParseState {
+    return this.state;
+  }
+
+  private processLines(lines: readonly string[]): BridgeStreamEvent[] {
+    const events: BridgeStreamEvent[] = [];
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) {
+        continue;
+      }
+
+      let parsed: unknown;
+      let parsedAsObject = false;
+      if (trimmed.startsWith('{')) {
+        try {
+          parsed = JSON.parse(trimmed);
+          parsedAsObject = isRecord(parsed);
+        } catch {
+          parsedAsObject = false;
+        }
+      }
+
+      if (parsedAsObject && isRecord(parsed)) {
+        const mapped = this.driver.mapNdjsonEvent(parsed, this.state);
+        for (const event of mapped) {
+          if (event.type !== 'ignore') {
+            events.push(event);
+          }
+        }
+        continue;
+      }
+
+      if (this.outputMode === 'ndjson') {
+        continue;
+      }
+
+      const prefix = this.emittedPlainTextLine ? '\n' : '';
+      this.emittedPlainTextLine = true;
+      this.state.emittedDeltaText = true;
+      events.push({ type: 'text_delta', text: `${prefix}${line}` });
+    }
+
+    return events;
+  }
+}

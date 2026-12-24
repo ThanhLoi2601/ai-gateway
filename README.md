@@ -130,6 +130,36 @@ pnpm dev:web
    - When running directly on your machine (outside Docker), change `host.docker.internal` to `127.0.0.1` (same applies to **Ollama (Local)**).
 3. Attach the bridge's token (or placeholder key if the bridge does not require auth) under **Upstream keys** and reference it in any alias or call `<provider>/<model>` directly.
 
+### Host CLI Bridge (v1.2)
+`packages/cli-bridge` (`@ai-gateway/cli-bridge`) is a standalone sidecar that runs directly on your host machine (Windows / macOS / Linux) to wrap officially installed and signed-in CLIs (**`agy`**, **`claude`**, **`gemini`**, **`codex`**, **`opencode`**) behind an OpenAI-compatible HTTP API. Core `ai-gateway` never spawns CLI subprocesses or reads host credentials.
+
+1. **Start the sidecar on the host (zero-YAML works out of the box):**
+   - Windows PowerShell:
+     ```powershell
+     corepack.cmd pnpm dev:bridge
+     ```
+   - macOS / Linux:
+     ```bash
+     pnpm dev:bridge
+     ```
+   - Optional configuration: copy `packages/cli-bridge/cli-bridge.example.yaml` to `packages/cli-bridge/cli-bridge.yaml` (or pass `CLI_BRIDGE_CONFIG_PATH`), or override with env vars (`CLI_BRIDGE_HOST`, `CLI_BRIDGE_PORT`, `CLI_BRIDGE_API_KEY`, `CLI_BRIDGE_MAX_CONCURRENCY`, `CLI_BRIDGE_AGY_BIN`, `CLI_BRIDGE_CLAUDE_BIN`, `CLI_BRIDGE_GEMINI_BIN`, `CLI_BRIDGE_CODEX_BIN`, `CLI_BRIDGE_OPENCODE_BIN`).
+2. **Verify detected CLIs:**
+   ```bash
+   curl -s http://127.0.0.1:8790/healthz
+   curl -s http://127.0.0.1:8790/healthz?refresh=1   # rate-limited rescan
+   curl -s http://127.0.0.1:8790/v1/models
+   ```
+   Missing CLIs are reported cleanly as `"status": "missing"` without crashing startup; calling a missing driver returns HTTP `503` (`cli_driver_unavailable`) so `ai-gateway` can fall back automatically to an official API provider.
+3. **Connect it in the Web UI via the `Host CLI Bridge` preset:**
+   - Open **Providers → Add from preset** and pick **Host CLI Bridge (agy / claude / gemini / codex / opencode)** (`type: openai_compat`).
+   - **Local `ai-gateway` (outside Docker):** keep `http://127.0.0.1:8790/v1`.
+   - **Dockerized `ai-gateway`:** change `baseUrl` to `http://host.docker.internal:8790/v1`, then start the host bridge with `CLI_BRIDGE_HOST=0.0.0.0` **and** a `CLI_BRIDGE_API_KEY` of at least **16 characters** (the bridge refuses to boot on non-loopback hosts without one). Add that same token as the provider's upstream key (or any placeholder string if running loopback-only without `CLI_BRIDGE_API_KEY`).
+   - Reference models as `<driver>` (CLI default, e.g. `agy`) or `<driver>/<model-id>` (e.g. `agy/gemini-2.5-pro`, `opencode/anthropic/claude-sonnet-4-5`) in **Model aliases** alongside official API fallbacks.
+4. **Safety & ToS Notes:**
+   - Only use official CLIs that you personally installed and authenticated, in accordance with each provider's Terms of Service.
+   - `cli-bridge` enforces `shell: false`, passes all prompts exclusively via `stdin`, runs every request inside an isolated empty temp `cwd` cleaned up on exit, strips gateway/bridge secrets from subprocess env, rejects client-side `tools`/`functions`/`tool_calls` (`400 tools_not_supported`), limits concurrency (`429 rate_limit_error`), and kills the full process tree on timeout or client disconnect (`AbortSignal`).
+   - `packages/cli-bridge` is excluded from the `ai-gateway` Docker image via `.dockerignore`.
+
 ---
 
 ## 5. Connecting Clients
@@ -258,12 +288,15 @@ The 3-stage `Dockerfile` builds `web/dist` (`web-builder`), compiles the TypeScr
 ## 9. Development Verification Commands
 
 ```bash
-pnpm typecheck   # tsc --noEmit (server + web/)
-pnpm lint        # biome check . (server + web/)
-pnpm test        # vitest run
-pnpm build       # builds dist/ (server) and web/dist/ (web/)
+pnpm typecheck   # tsc --noEmit (server + web/ + packages/cli-bridge/)
+pnpm lint        # biome check . (server + web/ + packages/cli-bridge/)
+pnpm test        # vitest run (root + packages/cli-bridge/)
+pnpm test:bridge # vitest run packages/cli-bridge/tests
+pnpm build       # builds dist/ (server), web/dist/ (web/), and packages/cli-bridge/dist/
+pnpm build:bridge # builds packages/cli-bridge/dist/
 pnpm dev         # Hono backend watch mode (:8787)
 pnpm dev:web     # Vite dev server (:5173, proxies /admin -> :8787)
+pnpm dev:bridge  # Host CLI Bridge sidecar watch mode (:8790)
 ```
 
 On Windows PowerShell without global `pnpm` shim, prefix commands with `corepack.cmd pnpm`.

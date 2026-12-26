@@ -2,6 +2,7 @@ export const CLI_DRIVER_IDS = ['agy', 'claude', 'gemini', 'codex', 'opencode'] a
 export type CliDriverId = (typeof CLI_DRIVER_IDS)[number];
 
 export const MODEL_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/;
+export const ACCOUNT_LABEL_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/;
 
 export const OUTPUT_MODES = ['auto', 'ndjson', 'text'] as const;
 export type OutputMode = (typeof OUTPUT_MODES)[number];
@@ -17,6 +18,9 @@ export interface DriverConfig {
   binaryPath: string;
   defaultModel: string;
   extraArgs: string[];
+  loginArgs?: string[];
+  extraLoginArgs?: string[];
+  statusArgs?: string[];
   timeoutMs: number;
   outputMode: OutputMode;
   effort?: AgyEffort;

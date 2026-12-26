@@ -2,6 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { Hono } from 'hono';
 import { z } from 'zod';
+import { LoginSessionManager } from './accounts/login-session.js';
+import {
+  AccountPool,
+  AccountPoolError,
+  type CliFailureKind,
+  RATE_LIMIT_STDERR_REGEX,
+  classifyCliError,
+} from './accounts/pool.js';
+import { buildProfileEnv, ensureProfileDirectories } from './accounts/profile-env.js';
+import { AccountStore, type CliAccount } from './accounts/store.js';
 import type { BridgeConfig } from './config/schema.js';
 import { createBearerAuthMiddleware } from './core/auth.js';
 import { ConcurrencyLimitError, ConcurrencyLimiter } from './core/concurrency.js';
@@ -16,9 +26,8 @@ import {
   redactSecrets,
 } from './core/types.js';
 import { DriverRegistry, DriverRegistryError } from './drivers/registry.js';
-
-const RATE_LIMIT_STDERR_REGEX =
-  /\b(429|rate[ -]?limit|too many requests|quota exceeded|resource_exhausted|overloaded|capacity|throttl)/i;
+import { InstallJobManager } from './installer/job-manager.js';
+import { createBridgeAdminRoutes } from './routes/admin.js';
 
 const textPartSchema = z.object({
   type: z.literal('text'),
@@ -49,6 +58,10 @@ export interface BridgeAppOptions {
   config: BridgeConfig;
   registry?: DriverRegistry;
   limiter?: ConcurrencyLimiter;
+  accountStore?: AccountStore;
+  accountPool?: AccountPool;
+  installJobManager?: InstallJobManager;
+  loginSessionManager?: LoginSessionManager;
   logger?: BridgeLogger;
   baseEnv?: NodeJS.ProcessEnv;
   startedAtMs?: number;
@@ -268,6 +281,35 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       queueTimeoutMs: config.server.queueTimeoutMs,
     });
   const activeRequests = options.activeRequests ?? new Set<AbortController>();
+  const accountStore =
+    options.accountStore ??
+    new AccountStore({
+      profilesDir: config.server.profilesDir,
+    });
+  const accountPool =
+    options.accountPool ??
+    new AccountPool({
+      store: accountStore,
+    });
+  const installJobManager =
+    options.installJobManager ??
+    new InstallJobManager({
+      registry,
+      toolsDir: config.server.toolsDir,
+      baseEnv,
+      logger,
+      extraSecrets: apiKey ? [apiKey] : [],
+    });
+  const loginSessionManager =
+    options.loginSessionManager ??
+    new LoginSessionManager({
+      registry,
+      store: accountStore,
+      baseEnv,
+      logger,
+      extraSecrets: apiKey ? [apiKey] : [],
+      tempRootDir: options.tempRootDir,
+    });
 
   const app = new Hono<{ Bindings: NodeServerBindings }>();
 
@@ -287,6 +329,17 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       200,
     );
   });
+
+  app.use('/admin/*', createBearerAuthMiddleware(apiKey));
+  app.route(
+    '/admin',
+    createBridgeAdminRoutes({
+      registry,
+      jobManager: installJobManager,
+      accountStore,
+      loginManager: loginSessionManager,
+    }),
+  );
 
   app.use('/v1/*', createBearerAuthMiddleware(apiKey));
 
@@ -351,6 +404,22 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       throw error;
     }
 
+    let selection: ReturnType<AccountPool['selectCandidates']>;
+    try {
+      selection = accountPool.selectCandidates(target.driverId, target.accountLabel);
+    } catch (error) {
+      if (error instanceof AccountPoolError) {
+        if (error.retryAfterSec !== undefined) {
+          c.header('Retry-After', String(error.retryAfterSec));
+        }
+        return c.json(openAIError(error.message, error.type, error.code, 'model'), error.status);
+      }
+      throw error;
+    }
+
+    const candidates: Array<CliAccount | null> =
+      selection.mode === 'system-default' ? [null] : selection.accounts;
+
     const promptMessages: PromptMessage[] = parsedBody.data.messages.map((msg) => ({
       role: msg.role,
       content:
@@ -385,55 +454,102 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
 
     let cleanedUp = false;
     let activeIncremented = false;
+    const decrementActiveIfNeeded = (): void => {
+      if (activeIncremented) {
+        activeIncremented = false;
+        registry.decrementActive(target.driverId);
+      }
+    };
     const cleanupResources = (): void => {
       if (cleanedUp) {
         return;
       }
       cleanedUp = true;
-      if (activeIncremented) {
-        registry.decrementActive(target.driverId);
-      }
+      decrementActiveIfNeeded();
       releaseSlot?.();
       abortHandle.cleanup();
     };
 
+    const setBridgeHeaders = (account: CliAccount | null, rotations: number): void => {
+      c.header('X-Cli-Bridge-Driver', target.driverId);
+      c.header('X-Cli-Bridge-Account', account ? account.label : 'system-default');
+      c.header('X-Cli-Bridge-Rotations', String(rotations));
+    };
+
+    let rotations = 0;
+    let sawRateLimit = false;
+    let lastFailure: {
+      status: 429 | 502 | 503 | 504;
+      type: string;
+      code: string;
+      message: string;
+      retryAfter?: string;
+    } | null = null;
+
     try {
-      const driverRunOptions = {
-        model: target.upstreamModel,
-        timeoutMs: target.driverConfig.timeoutMs,
-        requestId,
-        signal: abortHandle.controller.signal,
-        config: target.driverConfig,
-        prompt,
-      };
-      const args = target.driver.buildArgs(driverRunOptions);
-      const envOverrides = target.driver.buildEnv?.(driverRunOptions);
+      for (let attemptIdx = 0; attemptIdx < candidates.length; attemptIdx += 1) {
+        if (abortHandle.controller.signal.aborted) {
+          cleanupResources();
+          return new Response(null, { status: 499 });
+        }
 
-      registry.incrementActive(target.driverId);
-      activeIncremented = true;
+        const account = candidates[attemptIdx] ?? null;
+        if (account) {
+          ensureProfileDirectories(target.driverId, account.profileDir);
+        }
 
-      const proc = await runCliProcess({
-        binaryPath: target.binaryPath,
-        args,
-        prompt,
-        requestId,
-        timeoutMs: target.driverConfig.timeoutMs,
-        signal: abortHandle.controller.signal,
-        envOverrides,
-        baseEnv,
-        extraSecrets: apiKey ? [apiKey] : [],
-        tempRootDir: options.tempRootDir,
-      });
+        const profileEnv = account
+          ? buildProfileEnv(target.driverId, account.profileDir)
+          : undefined;
+        const driverRunOptions = {
+          model: target.upstreamModel,
+          timeoutMs: target.driverConfig.timeoutMs,
+          requestId,
+          signal: abortHandle.controller.signal,
+          config: target.driverConfig,
+          prompt,
+          envOverrides: profileEnv,
+        };
+        const args = target.driver.buildArgs(driverRunOptions);
+        const driverEnv = target.driver.buildEnv?.(driverRunOptions);
+        const envOverrides =
+          driverEnv || profileEnv ? { ...(driverEnv ?? {}), ...(profileEnv ?? {}) } : undefined;
 
-      const parser = new NdjsonStreamParser(target.driver, target.driverConfig.outputMode);
+        registry.incrementActive(target.driverId);
+        activeIncremented = true;
 
-      if (!parsedBody.data.stream) {
-        const textParts: string[] = [];
-        const reasoningParts: string[] = [];
-        let streamError: string | undefined;
+        const proc = await runCliProcess({
+          binaryPath: target.binaryPath,
+          args,
+          prompt,
+          requestId,
+          timeoutMs: target.driverConfig.timeoutMs,
+          signal: abortHandle.controller.signal,
+          envOverrides,
+          baseEnv,
+          extraSecrets: apiKey ? [apiKey] : [],
+          tempRootDir: options.tempRootDir,
+        });
 
-        for await (const chunk of proc.stdout) {
-          for (const event of parser.push(chunk)) {
+        const parser = new NdjsonStreamParser(target.driver, target.driverConfig.outputMode);
+
+        if (!parsedBody.data.stream) {
+          const textParts: string[] = [];
+          const reasoningParts: string[] = [];
+          let streamError: string | undefined;
+
+          for await (const chunk of proc.stdout) {
+            for (const event of parser.push(chunk)) {
+              if (event.type === 'text_delta') {
+                textParts.push(event.text);
+              } else if (event.type === 'reasoning_delta') {
+                reasoningParts.push(event.text);
+              } else if (event.type === 'error') {
+                streamError = event.message;
+              }
+            }
+          }
+          for (const event of parser.flush()) {
             if (event.type === 'text_delta') {
               textParts.push(event.text);
             } else if (event.type === 'reasoning_delta') {
@@ -442,344 +558,464 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               streamError = event.message;
             }
           }
-        }
-        for (const event of parser.flush()) {
-          if (event.type === 'text_delta') {
-            textParts.push(event.text);
-          } else if (event.type === 'reasoning_delta') {
-            reasoningParts.push(event.text);
-          } else if (event.type === 'error') {
-            streamError = event.message;
+
+          const result = await proc.done;
+          decrementActiveIfNeeded();
+
+          if (result.abortReason === 'client') {
+            cleanupResources();
+            return new Response(null, { status: 499 });
           }
-        }
 
-        const result = await proc.done;
-        cleanupResources();
+          if (result.abortReason === 'timeout' || result.exitCode !== 0 || streamError) {
+            const rawErrText = streamError ?? result.stderr;
+            const kind: CliFailureKind = classifyCliError(
+              rawErrText,
+              result.exitCode,
+              result.abortReason,
+            );
+            const failure = classifyProcessFailure(
+              rawErrText,
+              result.exitCode,
+              result.abortReason,
+              target.driverId,
+              apiKey,
+            );
+            lastFailure =
+              selection.mode === 'pinned' && kind === 'auth_expired'
+                ? {
+                    status: 503,
+                    type: 'api_error',
+                    code: 'account_auth_expired',
+                    message: failure.message,
+                  }
+                : failure;
 
-        if (result.abortReason === 'client') {
-          return new Response(null, { status: 499 });
-        }
-        if (result.abortReason === 'timeout' || result.exitCode !== 0 || streamError) {
-          const failure = classifyProcessFailure(
-            streamError ?? result.stderr,
-            result.exitCode,
-            result.abortReason,
-            target.driverId,
-            apiKey,
-          );
-          logger.warn('cli_request_failed', {
+            if (kind === 'rate_limit') {
+              sawRateLimit = true;
+              if (account) {
+                accountPool.recordRateLimit(account.id);
+              }
+            } else if (kind === 'auth_expired' && account) {
+              accountPool.recordAuthExpired(account.id);
+            }
+
+            logger.warn('cli_request_failed', {
+              requestId,
+              driver: target.driverId,
+              account: account?.label ?? 'system-default',
+              kind,
+              status: lastFailure.status,
+              exitCode: result.exitCode,
+              abortReason: result.abortReason,
+            });
+
+            if (
+              selection.mode === 'pool' &&
+              (kind === 'rate_limit' || kind === 'auth_expired') &&
+              attemptIdx < candidates.length - 1
+            ) {
+              rotations += 1;
+              continue;
+            }
+            break;
+          }
+
+          if (account) {
+            accountPool.recordSuccess(account.id);
+          }
+          cleanupResources();
+
+          const outputText = textParts.join('');
+          const reasoningText = reasoningParts.join('');
+          const state = parser.getState();
+          const hasReportedUsage = state.inputTokens > 0 || state.outputTokens > 0;
+          const usage = hasReportedUsage
+            ? { promptTokens: state.inputTokens, completionTokens: state.outputTokens }
+            : estimateHeuristicUsage(promptChars, outputText.length + reasoningText.length);
+
+          const message: Record<string, unknown> = {
+            role: 'assistant',
+            content: outputText,
+          };
+          if (reasoningText.length > 0) {
+            message.reasoning_content = reasoningText;
+          }
+
+          setBridgeHeaders(account, rotations);
+          logger.info('cli_request_completed', {
             requestId,
             driver: target.driverId,
-            status: failure.status,
-            exitCode: result.exitCode,
-            abortReason: result.abortReason,
-          });
-          if (failure.retryAfter) {
-            c.header('Retry-After', failure.retryAfter);
-          }
-          return c.json(openAIError(failure.message, failure.type, failure.code), failure.status);
-        }
-
-        const outputText = textParts.join('');
-        const reasoningText = reasoningParts.join('');
-        const state = parser.getState();
-        const hasReportedUsage = state.inputTokens > 0 || state.outputTokens > 0;
-        const usage = hasReportedUsage
-          ? { promptTokens: state.inputTokens, completionTokens: state.outputTokens }
-          : estimateHeuristicUsage(promptChars, outputText.length + reasoningText.length);
-
-        const message: Record<string, unknown> = {
-          role: 'assistant',
-          content: outputText,
-        };
-        if (reasoningText.length > 0) {
-          message.reasoning_content = reasoningText;
-        }
-
-        logger.info('cli_request_completed', {
-          requestId,
-          driver: target.driverId,
-          model: target.responseModel,
-          stream: false,
-          promptTokens: usage.promptTokens,
-          completionTokens: usage.completionTokens,
-        });
-
-        return c.json(
-          {
-            id: completionId,
-            object: 'chat.completion',
-            created,
+            account: account?.label ?? 'system-default',
+            rotations,
             model: target.responseModel,
-            choices: [
-              {
-                index: 0,
-                message,
-                finish_reason: 'stop',
-              },
-            ],
-            usage: {
-              prompt_tokens: usage.promptTokens,
-              completion_tokens: usage.completionTokens,
-              total_tokens: usage.promptTokens + usage.completionTokens,
-            },
-          },
-          200,
-        );
-      }
-
-      // Streaming mode: buffer ONLY until the first meaningful event (or EOF)
-      // so pre-first-byte errors return proper HTTP 429/502/504 status codes.
-      const stdoutIterator = proc.stdout[Symbol.asyncIterator]();
-      const pendingEvents: BridgeStreamEvent[] = [];
-      let stdoutExhausted = false;
-      let firstEvent: BridgeStreamEvent | undefined;
-      let preFirstByteError: string | undefined;
-      let outputChars = 0;
-
-      while (!firstEvent && !preFirstByteError) {
-        while (pendingEvents.length > 0) {
-          const event = pendingEvents.shift();
-          if (!event) {
-            continue;
-          }
-          if (event.type === 'text_delta' || event.type === 'reasoning_delta') {
-            firstEvent = event;
-            break;
-          }
-          if (event.type === 'error') {
-            preFirstByteError = event.message;
-            break;
-          }
-        }
-        if (firstEvent || preFirstByteError || stdoutExhausted) {
-          break;
-        }
-        const next = await stdoutIterator.next();
-        if (next.done) {
-          stdoutExhausted = true;
-          pendingEvents.push(...parser.flush());
-        } else {
-          pendingEvents.push(...parser.push(next.value));
-        }
-      }
-
-      if (!firstEvent) {
-        const result = await proc.done;
-        cleanupResources();
-
-        if (result.abortReason === 'client') {
-          return new Response(null, { status: 499 });
-        }
-        if (result.abortReason === 'timeout' || result.exitCode !== 0 || preFirstByteError) {
-          const failure = classifyProcessFailure(
-            preFirstByteError ?? result.stderr,
-            result.exitCode,
-            result.abortReason,
-            target.driverId,
-            apiKey,
-          );
-          logger.warn('cli_stream_pre_first_byte_failed', {
-            requestId,
-            driver: target.driverId,
-            status: failure.status,
-            exitCode: result.exitCode,
-            abortReason: result.abortReason,
+            stream: false,
+            promptTokens: usage.promptTokens,
+            completionTokens: usage.completionTokens,
           });
-          if (failure.retryAfter) {
-            c.header('Retry-After', failure.retryAfter);
-          }
-          return c.json(openAIError(failure.message, failure.type, failure.code), failure.status);
+
+          return c.json(
+            {
+              id: completionId,
+              object: 'chat.completion',
+              created,
+              model: target.responseModel,
+              choices: [
+                {
+                  index: 0,
+                  message,
+                  finish_reason: 'stop',
+                },
+              ],
+              usage: {
+                prompt_tokens: usage.promptTokens,
+                completion_tokens: usage.completionTokens,
+                total_tokens: usage.promptTokens + usage.completionTokens,
+              },
+            },
+            200,
+          );
         }
-      }
 
-      const sseBody = new ReadableStream<Uint8Array>({
-        async start(streamController) {
-          let emittedRole = false;
-          let streamError: string | undefined;
-          let cancelled = false;
+        // Streaming mode: buffer ONLY until the first meaningful event (or EOF)
+        // so pre-first-byte errors can rotate accounts or return HTTP 429/502/503/504.
+        const stdoutIterator = proc.stdout[Symbol.asyncIterator]();
+        const pendingEvents: BridgeStreamEvent[] = [];
+        let stdoutExhausted = false;
+        let firstEvent: BridgeStreamEvent | undefined;
+        let preFirstByteError: string | undefined;
+        let outputChars = 0;
 
-          const enqueueSafe = (bytes: Uint8Array): void => {
-            if (cancelled) {
-              return;
+        while (!firstEvent && !preFirstByteError) {
+          while (pendingEvents.length > 0) {
+            const event = pendingEvents.shift();
+            if (!event) {
+              continue;
             }
+            if (event.type === 'text_delta' || event.type === 'reasoning_delta') {
+              firstEvent = event;
+              break;
+            }
+            if (event.type === 'error') {
+              preFirstByteError = event.message;
+              break;
+            }
+          }
+          if (firstEvent || preFirstByteError || stdoutExhausted) {
+            break;
+          }
+          const next = await stdoutIterator.next();
+          if (next.done) {
+            stdoutExhausted = true;
+            pendingEvents.push(...parser.flush());
+          } else {
+            pendingEvents.push(...parser.push(next.value));
+          }
+        }
+
+        if (!firstEvent) {
+          const result = await proc.done;
+          decrementActiveIfNeeded();
+
+          if (result.abortReason === 'client') {
+            cleanupResources();
+            return new Response(null, { status: 499 });
+          }
+
+          if (result.abortReason === 'timeout' || result.exitCode !== 0 || preFirstByteError) {
+            const rawErrText = preFirstByteError ?? result.stderr;
+            const kind: CliFailureKind = classifyCliError(
+              rawErrText,
+              result.exitCode,
+              result.abortReason,
+            );
+            const failure = classifyProcessFailure(
+              rawErrText,
+              result.exitCode,
+              result.abortReason,
+              target.driverId,
+              apiKey,
+            );
+            lastFailure =
+              selection.mode === 'pinned' && kind === 'auth_expired'
+                ? {
+                    status: 503,
+                    type: 'api_error',
+                    code: 'account_auth_expired',
+                    message: failure.message,
+                  }
+                : failure;
+
+            if (kind === 'rate_limit') {
+              sawRateLimit = true;
+              if (account) {
+                accountPool.recordRateLimit(account.id);
+              }
+            } else if (kind === 'auth_expired' && account) {
+              accountPool.recordAuthExpired(account.id);
+            }
+
+            logger.warn('cli_stream_pre_first_byte_failed', {
+              requestId,
+              driver: target.driverId,
+              account: account?.label ?? 'system-default',
+              kind,
+              status: lastFailure.status,
+              exitCode: result.exitCode,
+              abortReason: result.abortReason,
+            });
+
+            if (
+              selection.mode === 'pool' &&
+              (kind === 'rate_limit' || kind === 'auth_expired') &&
+              attemptIdx < candidates.length - 1
+            ) {
+              rotations += 1;
+              continue;
+            }
+            break;
+          }
+        }
+
+        let cancelled = false;
+        const sseBody = new ReadableStream<Uint8Array>({
+          async start(streamController) {
+            let emittedRole = false;
+            let streamError: string | undefined;
+
+            const enqueueSafe = (bytes: Uint8Array): void => {
+              if (cancelled) {
+                return;
+              }
+              try {
+                streamController.enqueue(bytes);
+              } catch {
+                cancelled = true;
+              }
+            };
+
+            const emitDelta = (event: BridgeStreamEvent): void => {
+              if (event.type === 'text_delta') {
+                outputChars += event.text.length;
+                const delta: Record<string, unknown> = { content: event.text };
+                if (!emittedRole) {
+                  emittedRole = true;
+                  delta.role = 'assistant';
+                }
+                enqueueSafe(
+                  formatSseData({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created,
+                    model: target.responseModel,
+                    choices: [{ index: 0, delta, finish_reason: null }],
+                  }),
+                );
+              } else if (event.type === 'reasoning_delta') {
+                outputChars += event.text.length;
+                const delta: Record<string, unknown> = { reasoning_content: event.text };
+                if (!emittedRole) {
+                  emittedRole = true;
+                  delta.role = 'assistant';
+                }
+                enqueueSafe(
+                  formatSseData({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created,
+                    model: target.responseModel,
+                    choices: [{ index: 0, delta, finish_reason: null }],
+                  }),
+                );
+              } else if (event.type === 'error') {
+                streamError = event.message;
+              }
+            };
+
             try {
-              streamController.enqueue(bytes);
-            } catch {
-              cancelled = true;
-            }
-          };
-
-          const emitDelta = (event: BridgeStreamEvent): void => {
-            if (event.type === 'text_delta') {
-              outputChars += event.text.length;
-              const delta: Record<string, unknown> = { content: event.text };
-              if (!emittedRole) {
-                emittedRole = true;
-                delta.role = 'assistant';
+              if (firstEvent) {
+                emitDelta(firstEvent);
               }
-              enqueueSafe(
-                formatSseData({
-                  id: completionId,
-                  object: 'chat.completion.chunk',
-                  created,
-                  model: target.responseModel,
-                  choices: [{ index: 0, delta, finish_reason: null }],
-                }),
-              );
-            } else if (event.type === 'reasoning_delta') {
-              outputChars += event.text.length;
-              const delta: Record<string, unknown> = { reasoning_content: event.text };
-              if (!emittedRole) {
-                emittedRole = true;
-                delta.role = 'assistant';
+              while (pendingEvents.length > 0 && !cancelled && !streamError) {
+                const event = pendingEvents.shift();
+                if (event) {
+                  emitDelta(event);
+                }
               }
-              enqueueSafe(
-                formatSseData({
-                  id: completionId,
-                  object: 'chat.completion.chunk',
-                  created,
-                  model: target.responseModel,
-                  choices: [{ index: 0, delta, finish_reason: null }],
-                }),
-              );
-            } else if (event.type === 'error') {
-              streamError = event.message;
-            }
-          };
 
-          try {
-            if (firstEvent) {
-              emitDelta(firstEvent);
-            }
-            while (pendingEvents.length > 0 && !cancelled && !streamError) {
-              const event = pendingEvents.shift();
-              if (event) {
-                emitDelta(event);
-              }
-            }
-
-            while (!stdoutExhausted && !cancelled && !streamError) {
-              const next = await stdoutIterator.next();
-              if (next.done) {
-                stdoutExhausted = true;
-                for (const event of parser.flush()) {
+              while (!stdoutExhausted && !cancelled && !streamError) {
+                const next = await stdoutIterator.next();
+                if (next.done) {
+                  stdoutExhausted = true;
+                  for (const event of parser.flush()) {
+                    emitDelta(event);
+                    if (streamError) {
+                      break;
+                    }
+                  }
+                  break;
+                }
+                for (const event of parser.push(next.value)) {
                   emitDelta(event);
                   if (streamError) {
                     break;
                   }
                 }
-                break;
               }
-              for (const event of parser.push(next.value)) {
-                emitDelta(event);
-                if (streamError) {
-                  break;
+
+              const result = await proc.done;
+              if (cancelled || result.abortReason === 'client') {
+                return;
+              }
+
+              if (result.abortReason === 'timeout' || result.exitCode !== 0 || streamError) {
+                const failure = classifyProcessFailure(
+                  streamError ?? result.stderr,
+                  result.exitCode,
+                  result.abortReason,
+                  target.driverId,
+                  apiKey,
+                );
+                // Post-first-byte errors MUST NOT rotate accounts; emit clean SSE error and close.
+                enqueueSafe(
+                  formatSseData(openAIError(failure.message, failure.type, failure.code)),
+                );
+                enqueueSafe(SSE_DONE_BYTES);
+                return;
+              }
+
+              if (account) {
+                accountPool.recordSuccess(account.id);
+              }
+
+              if (!emittedRole) {
+                enqueueSafe(
+                  formatSseData({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created,
+                    model: target.responseModel,
+                    choices: [
+                      { index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null },
+                    ],
+                  }),
+                );
+              }
+
+              enqueueSafe(
+                formatSseData({
+                  id: completionId,
+                  object: 'chat.completion.chunk',
+                  created,
+                  model: target.responseModel,
+                  choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                }),
+              );
+
+              const state = parser.getState();
+              const hasReportedUsage = state.inputTokens > 0 || state.outputTokens > 0;
+              const usage = hasReportedUsage
+                ? { promptTokens: state.inputTokens, completionTokens: state.outputTokens }
+                : estimateHeuristicUsage(promptChars, outputChars);
+
+              if (includeUsage) {
+                enqueueSafe(
+                  formatSseData({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created,
+                    model: target.responseModel,
+                    choices: [],
+                    usage: {
+                      prompt_tokens: usage.promptTokens,
+                      completion_tokens: usage.completionTokens,
+                      total_tokens: usage.promptTokens + usage.completionTokens,
+                    },
+                  }),
+                );
+              }
+
+              enqueueSafe(SSE_DONE_BYTES);
+              logger.info('cli_request_completed', {
+                requestId,
+                driver: target.driverId,
+                account: account?.label ?? 'system-default',
+                rotations,
+                model: target.responseModel,
+                stream: true,
+                promptTokens: usage.promptTokens,
+                completionTokens: usage.completionTokens,
+              });
+            } finally {
+              cleanupResources();
+              if (!cancelled) {
+                try {
+                  streamController.close();
+                } catch {
+                  // Stream already closed or cancelled.
                 }
               }
             }
+          },
+          cancel() {
+            cancelled = true;
+            abortHandle.controller.abort();
+          },
+        });
 
-            const result = await proc.done;
-            if (cancelled || result.abortReason === 'client') {
-              return;
-            }
+        return new Response(sseBody, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+            'X-Request-Id': requestId,
+            'X-Cli-Bridge-Driver': target.driverId,
+            'X-Cli-Bridge-Account': account ? account.label : 'system-default',
+            'X-Cli-Bridge-Rotations': String(rotations),
+          },
+        });
+      }
 
-            if (result.abortReason === 'timeout' || result.exitCode !== 0 || streamError) {
-              const failure = classifyProcessFailure(
-                streamError ?? result.stderr,
-                result.exitCode,
-                result.abortReason,
-                target.driverId,
-                apiKey,
-              );
-              enqueueSafe(formatSseData(openAIError(failure.message, failure.type, failure.code)));
-              enqueueSafe(SSE_DONE_BYTES);
-              return;
-            }
+      cleanupResources();
+      if (selection.mode === 'pool') {
+        if (sawRateLimit) {
+          c.header('Retry-After', '60');
+          return c.json(
+            openAIError(
+              lastFailure?.message ??
+                `All available accounts for driver "${target.driverId}" were rate-limited.`,
+              'rate_limit_error',
+              'all_accounts_rate_limited',
+            ),
+            429,
+          );
+        }
+        return c.json(
+          openAIError(
+            lastFailure?.message ??
+              `All available accounts for driver "${target.driverId}" failed.`,
+            'api_error',
+            'all_accounts_failed',
+          ),
+          503,
+        );
+      }
 
-            if (!emittedRole) {
-              enqueueSafe(
-                formatSseData({
-                  id: completionId,
-                  object: 'chat.completion.chunk',
-                  created,
-                  model: target.responseModel,
-                  choices: [
-                    { index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null },
-                  ],
-                }),
-              );
-            }
-
-            enqueueSafe(
-              formatSseData({
-                id: completionId,
-                object: 'chat.completion.chunk',
-                created,
-                model: target.responseModel,
-                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-              }),
-            );
-
-            const state = parser.getState();
-            const hasReportedUsage = state.inputTokens > 0 || state.outputTokens > 0;
-            const usage = hasReportedUsage
-              ? { promptTokens: state.inputTokens, completionTokens: state.outputTokens }
-              : estimateHeuristicUsage(promptChars, outputChars);
-
-            if (includeUsage) {
-              enqueueSafe(
-                formatSseData({
-                  id: completionId,
-                  object: 'chat.completion.chunk',
-                  created,
-                  model: target.responseModel,
-                  choices: [],
-                  usage: {
-                    prompt_tokens: usage.promptTokens,
-                    completion_tokens: usage.completionTokens,
-                    total_tokens: usage.promptTokens + usage.completionTokens,
-                  },
-                }),
-              );
-            }
-
-            enqueueSafe(SSE_DONE_BYTES);
-            logger.info('cli_request_completed', {
-              requestId,
-              driver: target.driverId,
-              model: target.responseModel,
-              stream: true,
-              promptTokens: usage.promptTokens,
-              completionTokens: usage.completionTokens,
-            });
-          } finally {
-            cleanupResources();
-            if (!cancelled) {
-              try {
-                streamController.close();
-              } catch {
-                // Stream already closed or cancelled.
-              }
-            }
-          }
-        },
-        cancel() {
-          abortHandle.controller.abort();
-          cleanupResources();
-        },
-      });
-
-      return new Response(sseBody, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache',
-          Connection: 'keep-alive',
-          'X-Accel-Buffering': 'no',
-          'X-Request-Id': requestId,
-        },
-      });
+      const fallbackFailure = lastFailure ?? {
+        status: 502 as const,
+        type: 'api_error',
+        code: 'cli_execution_failed',
+        message: `CLI driver "${target.driverId}" failed.`,
+      };
+      if (fallbackFailure.retryAfter) {
+        c.header('Retry-After', fallbackFailure.retryAfter);
+      }
+      return c.json(
+        openAIError(fallbackFailure.message, fallbackFailure.type, fallbackFailure.code),
+        fallbackFailure.status,
+      );
     } catch (error) {
       cleanupResources();
       if (abortHandle.controller.signal.aborted) {

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -101,5 +101,43 @@ describe('auth & config loader', () => {
     expect(timingSafeEqualString('secret-token-1', 'secret-token-1')).toBe(true);
     expect(timingSafeEqualString('secret-token-1', 'secret-token-2')).toBe(false);
     expect(timingSafeEqualString('short', 'much-longer-token')).toBe(false);
+  });
+
+  it('rejects whitespace-only or padded short API keys on non-loopback hosts', () => {
+    expect(() => assertBindAddressSafety('0.0.0.0', '                    ')).toThrow(/at least 16/);
+    expect(() => assertBindAddressSafety('0.0.0.0', '   short-key   ')).toThrow(/at least 16/);
+    expect(() => assertBindAddressSafety('0.0.0.0', '  valid-key-123456  ')).not.toThrow();
+  });
+
+  it('probes packages/cli-bridge/cli-bridge.yaml fallback and inherits server.requestTimeoutMs into drivers', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-fallback-yaml-'));
+    tempDirs.push(dir);
+    const nestedDir = path.join(dir, 'packages', 'cli-bridge');
+    mkdirSync(nestedDir, { recursive: true });
+    writeFileSync(
+      path.join(nestedDir, 'cli-bridge.yaml'),
+      [
+        'server:',
+        '  port: 9012',
+        '  requestTimeoutMs: 42000',
+        '  toolsDir: ./custom-tools',
+        '  profilesDir: ./custom-profiles',
+        'drivers:',
+        '  agy:',
+        '    binaryPath: custom-agy',
+        '  claude:',
+        '    timeoutMs: 99000',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const cfg = loadBridgeConfig({ cwd: dir, env: {} });
+    expect(cfg.server.port).toBe(9012);
+    expect(cfg.server.requestTimeoutMs).toBe(42000);
+    expect(cfg.server.toolsDir).toBe(path.resolve(dir, 'custom-tools'));
+    expect(cfg.server.profilesDir).toBe(path.resolve(dir, 'custom-profiles'));
+    expect(cfg.drivers.agy.timeoutMs).toBe(42000);
+    expect(cfg.drivers.gemini.timeoutMs).toBe(42000);
+    expect(cfg.drivers.claude.timeoutMs).toBe(99000);
   });
 });

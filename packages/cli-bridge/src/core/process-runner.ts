@@ -142,6 +142,7 @@ export function resolveExecutablePath(
   binarySpec: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  extraSearchDirs?: readonly string[],
 ): string | null {
   const trimmed = binarySpec.trim();
   if (trimmed.length === 0) {
@@ -151,6 +152,19 @@ export function resolveExecutablePath(
   const hasPathSeparator = trimmed.includes('/') || trimmed.includes('\\');
   if (hasPathSeparator) {
     return probeCandidateWithExtensions(path.resolve(trimmed), platform);
+  }
+
+  if (extraSearchDirs && extraSearchDirs.length > 0) {
+    for (const rawDir of extraSearchDirs) {
+      const dir = rawDir.trim().replace(/^"(.*)"$/, '$1');
+      if (dir.length === 0) {
+        continue;
+      }
+      const resolved = probeCandidateWithExtensions(path.join(dir, trimmed), platform);
+      if (resolved) {
+        return resolved;
+      }
+    }
   }
 
   const pathEnv = env.PATH ?? env.Path ?? '';
@@ -183,8 +197,8 @@ function readFilePrefixUtf8(filePath: string, maxBytes: number): string {
 
 export function extractNodeEntryFromCmdShim(shimPath: string, shimContent: string): string | null {
   const shimDir = path.dirname(shimPath);
-  const quotedPattern = /"(?:%~?dp0|%basedir%)[\\/]+([^"\r\n]+?\.(?:m?js|cjs))"/gi;
-  const unquotedPattern = /(?:%~?dp0|%basedir%)[\\/]+([^\s"\r\n]+?\.(?:m?js|cjs))/gi;
+  const quotedPattern = /"(?:%~dp0|%dp0%|%basedir%)[\\/]+([^"\r\n]+?\.(?:m?js|cjs))"/gi;
+  const unquotedPattern = /(?:%~dp0|%dp0%|%basedir%)[\\/]+([^\s"\r\n]+?\.(?:m?js|cjs))/gi;
 
   for (const pattern of [quotedPattern, unquotedPattern]) {
     let match = pattern.exec(shimContent);
@@ -306,6 +320,11 @@ export function buildSubprocessEnv(
       const lowerKey = key.toLowerCase();
       if (lowerKey.startsWith('cli_bridge_') || BLOCKED_ENV_EXACT_NAMES.has(lowerKey)) {
         continue;
+      }
+      for (const existingKey of Object.keys(filtered)) {
+        if (existingKey.toLowerCase() === lowerKey && existingKey !== key) {
+          delete filtered[existingKey];
+        }
       }
       filtered[key] = value;
     }
@@ -558,7 +577,12 @@ export async function runCliProcess(options: RunCliProcessOptions): Promise<CliP
 export async function runShortProbe(
   binaryPath: string,
   args: readonly string[],
-  options: { timeoutMs?: number; baseEnv?: NodeJS.ProcessEnv } = {},
+  options: {
+    timeoutMs?: number;
+    baseEnv?: NodeJS.ProcessEnv;
+    envOverrides?: Record<string, string>;
+    cwd?: string;
+  } = {},
 ): Promise<ProbeResult> {
   const timeoutMs = options.timeoutMs ?? 5000;
   let prepared: PreparedSpawnCommand;
@@ -573,7 +597,7 @@ export async function runShortProbe(
     };
   }
 
-  const env = buildSubprocessEnv(options.baseEnv ?? process.env);
+  const env = buildSubprocessEnv(options.baseEnv ?? process.env, options.envOverrides);
 
   return new Promise<ProbeResult>((resolve) => {
     let stdoutBuf: Buffer = Buffer.alloc(0);
@@ -585,6 +609,7 @@ export async function runShortProbe(
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(prepared.command, prepared.args, {
+        cwd: options.cwd,
         env,
         shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],

@@ -1,8 +1,26 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
 
 const args = process.argv.slice(2);
+
+function resolveProfileDir() {
+  if (process.env.CLAUDE_CONFIG_DIR) {
+    return process.env.CLAUDE_CONFIG_DIR;
+  }
+  if (process.env.CODEX_HOME) {
+    return process.env.CODEX_HOME;
+  }
+  if (process.env.GEMINI_CLI_HOME) {
+    return process.env.GEMINI_CLI_HOME;
+  }
+  if (process.env.XDG_DATA_HOME) {
+    return path.dirname(process.env.XDG_DATA_HOME);
+  }
+  return process.env.HOME || process.env.USERPROFILE || '';
+}
 
 if (args.includes('--version')) {
   const version = process.env.FAKE_CLI_VERSION || 'fake-cli 1.2.3';
@@ -15,6 +33,101 @@ if (args[0] === 'models') {
   process.stdout.write(
     'Fetching available models...\ngemini-2.5-pro\tGemini 2.5 Pro\nclaude-sonnet-4-5\tClaude Sonnet 4.5\n',
   );
+  process.exit(0);
+}
+
+const isStatusSubcommand =
+  (args[0] === 'login' && (args[1] === '--status' || args[1] === 'status')) ||
+  (args[0] === 'auth' && args[1] === 'status');
+
+if (isStatusSubcommand) {
+  const profileDir = resolveProfileDir();
+  const markerPath = profileDir ? path.join(profileDir, '.fake-auth-marker.json') : '';
+  if (markerPath && existsSync(markerPath)) {
+    process.stdout.write('Authenticated\n');
+    process.exit(0);
+  }
+  process.stderr.write('Not logged in\n');
+  process.exit(1);
+}
+
+const isLoginSubcommand =
+  (args[0] === 'login' && (args[1] === '--no-browser' || args[1] === '--device-auth')) ||
+  (args[0] === 'auth' && args[1] === 'login');
+
+async function runLoginSubcommand() {
+  const loginMode = process.env.FAKE_CLI_LOGIN_MODE || 'interactive';
+  const profileDir = resolveProfileDir();
+
+  if (loginMode === 'fail') {
+    process.stderr.write('Login failed unexpectedly\n');
+    process.exit(1);
+  }
+
+  if (loginMode === 'hang') {
+    const child = spawn(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 30000);'],
+      { stdio: 'ignore' },
+    );
+    if (process.env.FAKE_CLI_PID_FILE) {
+      writeFileSync(
+        process.env.FAKE_CLI_PID_FILE,
+        JSON.stringify({ parentPid: process.pid, childPid: child.pid }),
+        'utf8',
+      );
+    }
+    process.stdout.write('Open URL: https://auth.example.test/hang-login.\n');
+    await new Promise((resolve) => setTimeout(resolve, 30_000));
+    return;
+  }
+
+  process.stdout.write(
+    'Open this URL in your browser: https://auth.example.test/authorize?state=xyz123.\n',
+  );
+  process.stdout.write('Your verification device code is ABCD-1234\n');
+  process.stdout.write('Paste authorization code: ');
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Number.POSITIVE_INFINITY,
+  });
+  const code = await new Promise((resolve) => {
+    let done = false;
+    rl.once('line', (line) => {
+      if (!done) {
+        done = true;
+        resolve(line);
+      }
+    });
+    rl.once('close', () => {
+      if (!done) {
+        done = true;
+        resolve('');
+      }
+    });
+  });
+  rl.close();
+
+  if (process.env.FAKE_CLI_ECHO_INPUT === '1') {
+    process.stdout.write(`Received code: ${code}\n`);
+  }
+
+  if (!code || code.trim().length === 0) {
+    process.stderr.write('Missing authorization code\n');
+    process.exit(1);
+  }
+
+  if (profileDir) {
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(
+      path.join(profileDir, '.fake-auth-marker.json'),
+      JSON.stringify({ authenticated: true, ts: Date.now() }),
+      'utf8',
+    );
+  }
+
+  process.stdout.write('Login successful!\n');
   process.exit(0);
 }
 
@@ -51,6 +164,11 @@ function writeSplitUtf8(lines, splitChunks) {
 }
 
 async function main() {
+  if (isLoginSubcommand) {
+    await runLoginSubcommand();
+    return;
+  }
+
   const mode = process.env.FAKE_CLI_MODE || 'agy-ndjson';
   const splitUtf8 = process.env.FAKE_CLI_SPLIT_UTF8 === '1';
 
@@ -73,6 +191,36 @@ async function main() {
   }
 
   const stdinText = await readStdin();
+
+  const profileDir = resolveProfileDir();
+  const behaviorPath = profileDir ? path.join(profileDir, '.fake-behavior.json') : '';
+  if (behaviorPath && existsSync(behaviorPath)) {
+    const behavior = JSON.parse(readFileSync(behaviorPath, 'utf8'));
+    if (behavior.action === '429') {
+      process.stderr.write(behavior.stderr || 'Error: 429 quota exceeded for account\n');
+      process.exit(behavior.exitCode ?? 1);
+    }
+    if (behavior.action === '401') {
+      process.stderr.write(
+        behavior.stderr || 'Error: 401 unauthorized - token expired, please login\n',
+      );
+      process.exit(behavior.exitCode ?? 1);
+    }
+    if (behavior.action === 'post-first-byte-429') {
+      process.stdout.write(
+        `${JSON.stringify({ type: 'text_delta', text: behavior.text || 'partial-' })}\n`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      process.stderr.write(behavior.stderr || 'Error: 429 quota exceeded mid-stream\n');
+      process.exit(behavior.exitCode ?? 1);
+    }
+    if (behavior.action === 'ok') {
+      process.stdout.write(
+        `${JSON.stringify({ type: 'text_delta', text: behavior.text || 'profile-ok' })}\n${JSON.stringify({ type: 'result', usage: { input_tokens: 5, output_tokens: 3 } })}\n`,
+      );
+      return;
+    }
+  }
 
   if (mode === 'slow') {
     const delayMs = Number(process.env.FAKE_CLI_DELAY_MS || '400');

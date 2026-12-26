@@ -19,6 +19,7 @@ import { GatewayRuntime } from './core/runtime.js';
 import type { AppDatabase } from './db/client.js';
 import { UsageQueue } from './db/usage-queue.js';
 import type { GatewayVariables } from './middleware/virtual-key-auth.js';
+import { createAdminCliBridgeRoutes } from './routes/admin-cli-bridge.js';
 import { createAdminRoutes } from './routes/admin.js';
 import { createHealthRoutes } from './routes/health.js';
 import {
@@ -125,6 +126,18 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       runtime,
       executor,
       usageQueue,
+      now: options.now,
+    }),
+  );
+
+  app.route(
+    '/admin/cli-bridge',
+    createAdminCliBridgeRoutes({
+      adminMasterKey: options.config.env.ADMIN_MASTER_KEY,
+      runtime,
+      cliBridgeUrl: options.config.env.CLI_BRIDGE_URL,
+      cliBridgeApiKey: options.config.env.CLI_BRIDGE_API_KEY,
+      fetchImpl: options.fetchImpl,
       now: options.now,
     }),
   );

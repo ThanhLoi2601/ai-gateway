@@ -2,6 +2,9 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
+import { LoginSessionManager } from './accounts/login-session.js';
+import { AccountPool } from './accounts/pool.js';
+import { AccountStore } from './accounts/store.js';
 import { createBridgeApp } from './app.js';
 import { loadBridgeConfig } from './config/loader.js';
 import type { BridgeConfig } from './config/schema.js';
@@ -9,6 +12,7 @@ import { assertBindAddressSafety } from './core/auth.js';
 import { ConcurrencyLimiter } from './core/concurrency.js';
 import { type BridgeLogger, createBridgeLogger } from './core/types.js';
 import { DriverRegistry } from './drivers/registry.js';
+import { InstallJobManager } from './installer/job-manager.js';
 
 export interface StartBridgeServerOptions {
   config?: BridgeConfig;
@@ -25,6 +29,10 @@ export interface BridgeServerHandle {
   config: BridgeConfig;
   registry: DriverRegistry;
   limiter: ConcurrencyLimiter;
+  accountStore: AccountStore;
+  accountPool: AccountPool;
+  installJobManager: InstallJobManager;
+  loginSessionManager: LoginSessionManager;
   logger: BridgeLogger;
   ready: Promise<{ address: string; port: number }>;
   shutdown: (signal?: NodeJS.Signals | 'manual') => Promise<void>;
@@ -55,11 +63,38 @@ export async function startBridgeServer(
     queueTimeoutMs: config.server.queueTimeoutMs,
   });
 
+  const accountStore = new AccountStore({
+    profilesDir: config.server.profilesDir,
+  });
+  const accountPool = new AccountPool({
+    store: accountStore,
+  });
+  const extraSecrets = config.server.apiKey ? [config.server.apiKey] : [];
+  const installJobManager = new InstallJobManager({
+    registry,
+    toolsDir: config.server.toolsDir,
+    baseEnv,
+    logger,
+    extraSecrets,
+  });
+  const loginSessionManager = new LoginSessionManager({
+    registry,
+    store: accountStore,
+    baseEnv,
+    logger,
+    extraSecrets,
+    tempRootDir: options.tempRootDir,
+  });
+
   const activeRequests = new Set<AbortController>();
   const app = createBridgeApp({
     config,
     registry,
     limiter,
+    accountStore,
+    accountPool,
+    installJobManager,
+    loginSessionManager,
     logger,
     baseEnv,
     activeRequests,
@@ -111,6 +146,8 @@ export async function startBridgeServer(
     }
     shutdownPromise = (async () => {
       logger.info('cli_bridge_stopping', { signal, activeRequests: activeRequests.size });
+      installJobManager.shutdown();
+      loginSessionManager.shutdown();
       for (const controller of activeRequests) {
         controller.abort();
       }
@@ -142,6 +179,10 @@ export async function startBridgeServer(
     config,
     registry,
     limiter,
+    accountStore,
+    accountPool,
+    installJobManager,
+    loginSessionManager,
     logger,
     ready,
     shutdown,

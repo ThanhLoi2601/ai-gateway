@@ -1,6 +1,8 @@
+import path from 'node:path';
 import type { BridgeConfig } from '../config/schema.js';
 import { resolveExecutablePath, runShortProbe, validateModelId } from '../core/process-runner.js';
 import {
+  ACCOUNT_LABEL_REGEX,
   CLI_DRIVER_IDS,
   type CliAvailability,
   type CliDriver,
@@ -40,6 +42,7 @@ export interface ParsedModelTarget {
   driverId: CliDriverId;
   driverConfig: DriverConfig;
   binaryPath: string;
+  accountLabel: string | undefined;
   upstreamModel: string | undefined;
   responseModel: string;
 }
@@ -84,6 +87,7 @@ function isDriverId(value: string): value is CliDriverId {
 
 export class DriverRegistry {
   private readonly config: BridgeConfig;
+  private readonly toolsBinDir: string;
   private readonly drivers = new Map<CliDriverId, CliDriver>();
   private readonly availability = new Map<CliDriverId, CliAvailability>();
   private readonly modelCache = new Map<CliDriverId, ModelCacheEntry>();
@@ -93,6 +97,7 @@ export class DriverRegistry {
 
   constructor(options: DriverRegistryOptions) {
     this.config = options.config;
+    this.toolsBinDir = path.join(options.config.server.toolsDir, 'node_modules', '.bin');
     this.baseEnv = options.baseEnv ?? process.env;
     this.now = options.now ?? (() => Date.now());
 
@@ -130,15 +135,46 @@ export class DriverRegistry {
     }
   }
 
+  getToolsDir(): string {
+    return this.config.server.toolsDir;
+  }
+
+  getDriverAvailability(id: CliDriverId): CliAvailability {
+    const entry = this.availability.get(id);
+    return entry
+      ? { ...entry }
+      : { status: 'missing', binaryPath: null, version: null, activeProcesses: 0 };
+  }
+
   getAvailabilitySnapshot(): Record<CliDriverId, CliAvailability> {
     const snapshot = {} as Record<CliDriverId, CliAvailability>;
     for (const id of CLI_DRIVER_IDS) {
-      const entry = this.availability.get(id);
-      snapshot[id] = entry
-        ? { ...entry }
-        : { status: 'missing', binaryPath: null, version: null, activeProcesses: 0 };
+      snapshot[id] = this.getDriverAvailability(id);
     }
     return snapshot;
+  }
+
+  async refreshDriver(id: CliDriverId): Promise<CliAvailability> {
+    this.modelCache.delete(id);
+    await this.detectOne(id);
+    return this.getDriverAvailability(id);
+  }
+
+  async refreshAll(options: { minIntervalMs?: number } = {}): Promise<{
+    refreshed: boolean;
+    drivers: Record<CliDriverId, CliAvailability>;
+  }> {
+    const minIntervalMs = options.minIntervalMs ?? this.config.server.healthRefreshMinIntervalMs;
+    const nowMs = this.now();
+    if (
+      minIntervalMs > 0 &&
+      this.lastRefreshAtMs > 0 &&
+      nowMs - this.lastRefreshAtMs < minIntervalMs
+    ) {
+      return { refreshed: false, drivers: this.getAvailabilitySnapshot() };
+    }
+    const drivers = await this.detectAll({ force: true });
+    return { refreshed: true, drivers };
   }
 
   async detectAll(
@@ -191,7 +227,12 @@ export class DriverRegistry {
       return;
     }
 
-    const resolvedPath = resolveExecutablePath(driverConfig.binaryPath, this.baseEnv);
+    const resolvedPath = resolveExecutablePath(
+      driverConfig.binaryPath,
+      this.baseEnv,
+      process.platform,
+      [this.toolsBinDir],
+    );
     if (!resolvedPath) {
       this.availability.set(id, {
         status: 'missing',
@@ -249,8 +290,12 @@ export class DriverRegistry {
     }
 
     const slashIndex = trimmed.indexOf('/');
-    const driverPart = slashIndex >= 0 ? trimmed.slice(0, slashIndex) : trimmed;
+    const headPart = slashIndex >= 0 ? trimmed.slice(0, slashIndex) : trimmed;
     const modelPart = slashIndex >= 0 ? trimmed.slice(slashIndex + 1) : undefined;
+
+    const atIndex = headPart.indexOf('@');
+    const driverPart = atIndex >= 0 ? headPart.slice(0, atIndex) : headPart;
+    const accountLabel = atIndex >= 0 ? headPart.slice(atIndex + 1) : undefined;
 
     if (!isDriverId(driverPart)) {
       throw new DriverRegistryError({
@@ -262,10 +307,20 @@ export class DriverRegistry {
       });
     }
 
+    if (accountLabel !== undefined && !ACCOUNT_LABEL_REGEX.test(accountLabel)) {
+      throw new DriverRegistryError({
+        message: `Invalid account label "${accountLabel}". Must match ${ACCOUNT_LABEL_REGEX.source}.`,
+        status: 400,
+        type: 'invalid_request_error',
+        code: 'invalid_account_label',
+        param: 'model',
+      });
+    }
+
     if (modelPart !== undefined) {
       if (modelPart.length === 0) {
         throw new DriverRegistryError({
-          message: `Model suffix after "${driverPart}/" must be non-empty.`,
+          message: `Model suffix after "${headPart}/" must be non-empty.`,
           status: 400,
           type: 'invalid_request_error',
           code: 'invalid_model',
@@ -322,13 +377,17 @@ export class DriverRegistry {
       }
     }
 
+    const responseModelPrefix = accountLabel ? `${driverPart}@${accountLabel}` : driverPart;
     return {
       driver,
       driverId: driverPart,
       driverConfig,
       binaryPath: info.binaryPath,
+      accountLabel,
       upstreamModel: effectiveModel,
-      responseModel: effectiveModel ? `${driverPart}/${effectiveModel}` : driverPart,
+      responseModel: effectiveModel
+        ? `${responseModelPrefix}/${effectiveModel}`
+        : responseModelPrefix,
     };
   }
 

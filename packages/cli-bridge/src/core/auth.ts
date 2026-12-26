@@ -17,7 +17,7 @@ export function assertBindAddressSafety(host: string, apiKey: string | undefined
   if (isLoopbackHost(host)) {
     return;
   }
-  const keyLength = apiKey?.length ?? 0;
+  const keyLength = apiKey?.trim().length ?? 0;
   if (keyLength < MIN_NON_LOOPBACK_API_KEY_LENGTH) {
     throw new Error(
       `Refusing to bind cli-bridge to non-loopback host "${host}" without CLI_BRIDGE_API_KEY of at least ${MIN_NON_LOOPBACK_API_KEY_LENGTH} characters.`,

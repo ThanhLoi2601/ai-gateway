@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   AGY_EFFORTS,
@@ -6,6 +8,9 @@ import {
   MODEL_ID_REGEX,
   OUTPUT_MODES,
 } from '../core/types.js';
+
+export const DEFAULT_TOOLS_DIR = path.join(os.homedir(), '.ai-gateway', 'cli-tools');
+export const DEFAULT_PROFILES_DIR = path.resolve('data', 'cli-profiles');
 
 export const DEFAULT_SERVER_CONFIG = {
   host: '127.0.0.1',
@@ -17,6 +22,8 @@ export const DEFAULT_SERVER_CONFIG = {
   requestTimeoutMs: 180000,
   modelCacheTtlMs: 300000,
   healthRefreshMinIntervalMs: 5000,
+  toolsDir: DEFAULT_TOOLS_DIR,
+  profilesDir: DEFAULT_PROFILES_DIR,
 };
 
 const optionalModelIdSchema = z
@@ -32,6 +39,9 @@ export function createDriverConfigSchema(defaultBinary: string) {
     binaryPath: z.string().trim().min(1).default(defaultBinary),
     defaultModel: optionalModelIdSchema,
     extraArgs: z.array(z.string()).default([]),
+    loginArgs: z.array(z.string()).optional(),
+    extraLoginArgs: z.array(z.string()).default([]),
+    statusArgs: z.array(z.string()).optional(),
     timeoutMs: z
       .number()
       .int()
@@ -79,6 +89,8 @@ export const serverConfigSchema = z.object({
     .min(0)
     .max(300000)
     .default(DEFAULT_SERVER_CONFIG.healthRefreshMinIntervalMs),
+  toolsDir: z.string().trim().min(1).default(DEFAULT_SERVER_CONFIG.toolsDir),
+  profilesDir: z.string().trim().min(1).default(DEFAULT_SERVER_CONFIG.profilesDir),
 });
 
 export const bridgeConfigSchema = z.object({

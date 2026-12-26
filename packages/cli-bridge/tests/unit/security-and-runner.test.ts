@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ import {
   appendCappedBuffer,
   buildSubprocessEnv,
   prepareSpawnCommand,
+  resolveExecutablePath,
   runCliProcess,
   validateModelId,
 } from '../../src/core/process-runner.js';
@@ -133,6 +134,18 @@ describe('security, driver args & process runner', () => {
       args: [scriptPath, '-m', 'gemini-2.5-flash'],
       shell: false,
     });
+
+    // Standard npm global .cmd shim uses %dp0%\...
+    const npmResolved = prepareSpawnCommand(shimPath, ['--version'], {
+      platform: 'win32',
+      nodeExecPath: 'C:\\node\\node.exe',
+      readShim: () => `@ECHO off\r\n"%dp0%\\..\\entry.mjs" %*\r\n`,
+    });
+    expect(npmResolved).toEqual({
+      command: 'C:\\node\\node.exe',
+      args: [scriptPath, '--version'],
+      shell: false,
+    });
     expect(entryJs).toBeTruthy();
 
     // Non-JS .cmd fallback rejects unsafe args.
@@ -173,6 +186,36 @@ describe('security, driver args & process runner', () => {
     expect(filtered.CLI_BRIDGE_MAX_CONCURRENCY).toBeUndefined();
     expect(filtered.ADMIN_MASTER_KEY).toBeUndefined();
     expect(filtered.ENCRYPTION_MASTER_KEY).toBeUndefined();
+
+    // Case-insensitive env override replaces existing Windows-cased key cleanly.
+    const overridden = buildSubprocessEnv(
+      { UserProfile: 'C:\\Users\\Original', AppData: 'C:\\Orig\\Roaming' },
+      { USERPROFILE: 'C:\\Profiles\\Acc1', APPDATA: 'C:\\Profiles\\Acc1\\Roaming' },
+    );
+    expect(overridden.UserProfile).toBeUndefined();
+    expect(overridden.USERPROFILE).toBe('C:\\Profiles\\Acc1');
+    expect(overridden.AppData).toBeUndefined();
+    expect(overridden.APPDATA).toBe('C:\\Profiles\\Acc1\\Roaming');
+  });
+
+  it('prefers extraSearchDirs (toolsDir/.bin) before system PATH', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-path-pref-'));
+    tempDirs.push(dir);
+    const toolsBin = path.join(dir, 'tools-bin');
+    const pathBin = path.join(dir, 'path-bin');
+    mkdirSync(toolsBin, { recursive: true });
+    mkdirSync(pathBin, { recursive: true });
+
+    const ext = process.platform === 'win32' ? '.cmd' : '';
+    const toolsFile = path.join(toolsBin, `mycli${ext}`);
+    const pathFile = path.join(pathBin, `mycli${ext}`);
+    writeFileSync(toolsFile, '#!/bin/sh\necho tools\n', { mode: 0o755 });
+    writeFileSync(pathFile, '#!/bin/sh\necho path\n', { mode: 0o755 });
+
+    const resolved = resolveExecutablePath('mycli', { PATH: pathBin }, process.platform, [
+      toolsBin,
+    ]);
+    expect(resolved).toBe(toolsFile);
   });
 
   it('runs fake-cli inside an isolated empty cwd, strips secrets, and deletes cwd after completion', async () => {

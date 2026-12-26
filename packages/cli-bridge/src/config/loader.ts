@@ -69,9 +69,15 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
     }
     rawConfig = readYamlConfig(resolvedPath);
   } else {
-    const defaultPath = path.join(cwd, 'cli-bridge.yaml');
-    if (existsSync(defaultPath)) {
-      rawConfig = readYamlConfig(defaultPath);
+    const candidates = [
+      path.join(cwd, 'cli-bridge.yaml'),
+      path.join(cwd, 'packages', 'cli-bridge', 'cli-bridge.yaml'),
+    ];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) {
+        rawConfig = readYamlConfig(candidate);
+        break;
+      }
     }
   }
 
@@ -119,6 +125,31 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
     server.requestTimeoutMs = requestTimeoutMs;
   }
 
+  const rawToolsDir =
+    env.CLI_BRIDGE_TOOLS_DIR?.trim() ||
+    (typeof server.toolsDir === 'string' ? server.toolsDir.trim() : '') ||
+    (typeof rawConfig.toolsDir === 'string' ? rawConfig.toolsDir.trim() : '');
+  if (rawToolsDir) {
+    server.toolsDir = path.resolve(cwd, rawToolsDir);
+  }
+
+  const rawProfilesDir =
+    env.CLI_BRIDGE_PROFILES_DIR?.trim() ||
+    (typeof server.profilesDir === 'string' ? server.profilesDir.trim() : '') ||
+    (typeof rawConfig.profilesDir === 'string' ? rawConfig.profilesDir.trim() : '');
+  if (rawProfilesDir) {
+    server.profilesDir = path.resolve(cwd, rawProfilesDir);
+  } else {
+    server.profilesDir = path.resolve(cwd, 'data', 'cli-profiles');
+  }
+
+  const effectiveRequestTimeoutMs =
+    requestTimeoutMs !== undefined
+      ? requestTimeoutMs
+      : typeof server.requestTimeoutMs === 'number'
+        ? server.requestTimeoutMs
+        : undefined;
+
   for (const id of CLI_DRIVER_IDS) {
     const prefix = `CLI_BRIDGE_${id.toUpperCase()}`;
     const driverObj = cloneDriverRecord(drivers, id);
@@ -148,8 +179,8 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
       touched = true;
     }
 
-    if (requestTimeoutMs !== undefined && driverObj.timeoutMs === undefined) {
-      driverObj.timeoutMs = requestTimeoutMs;
+    if (effectiveRequestTimeoutMs !== undefined && driverObj.timeoutMs === undefined) {
+      driverObj.timeoutMs = effectiveRequestTimeoutMs;
       touched = true;
     }
 

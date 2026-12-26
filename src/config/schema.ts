@@ -38,6 +38,37 @@ export const envSchema = z.object({
   ADMIN_MASTER_KEY: z.string().trim().min(32, 'ADMIN_MASTER_KEY must be at least 32 characters'),
   COOKIE_SECURE: z.preprocess(parseOptionalBooleanEnv, z.boolean().optional()),
   TRUST_PROXY: z.preprocess(parseOptionalBooleanEnv, z.boolean().optional()),
+  CLI_BRIDGE_URL: z.preprocess(
+    (v) => {
+      if (typeof v !== 'string') {
+        return v;
+      }
+      const trimmed = v.trim();
+      return trimmed === '' ? undefined : trimmed;
+    },
+    z
+      .string()
+      .url()
+      .refine(
+        (value) => {
+          try {
+            const protocol = new URL(value).protocol;
+            return protocol === 'http:' || protocol === 'https:';
+          } catch {
+            return false;
+          }
+        },
+        { message: 'CLI_BRIDGE_URL must use http:// or https:// protocol' },
+      )
+      .optional(),
+  ),
+  CLI_BRIDGE_API_KEY: z.preprocess((v) => {
+    if (typeof v !== 'string') {
+      return v;
+    }
+    const trimmed = v.trim();
+    return trimmed === '' ? undefined : trimmed;
+  }, z.string().min(1).optional()),
   ENCRYPTION_MASTER_KEY: z.preprocess(
     (v) => {
       if (typeof v !== 'string') {

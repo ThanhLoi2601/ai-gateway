@@ -1,4 +1,4 @@
-# Unified AI Provider (AI Gateway) — v1.1
+# Unified AI Provider (AI Gateway) — v1.2
 
 A self-hosted **AI Gateway** built on **Node.js 22 LTS**, **TypeScript**, **Hono**, **Drizzle ORM**, **SQLite (WAL)**, and a built-in **React 19 Web UI Dashboard (`/ui`)**. It runs in a single Docker container and exposes both OpenAI-compatible (`/v1/chat/completions`, `/v1/models`) and Anthropic Messages (`/v1/messages`, `/v1/messages/count_tokens`) APIs in front of multiple official upstream providers.
 

@@ -7,6 +7,8 @@ server:
   requestTimeoutMs: 180000
   modelCacheTtlMs: 300000
   healthRefreshMinIntervalMs: 5000
+  # toolsDir: ~/.ai-gateway/cli-tools # Override via CLI_BRIDGE_TOOLS_DIR
+  # profilesDir: ./data/cli-profiles # Override via CLI_BRIDGE_PROFILES_DIR
 
 drivers:
   agy:
@@ -16,6 +18,7 @@ drivers:
     effort: medium # none | low | medium | high | xhigh | max
     outputMode: auto # auto | ndjson | text
     extraArgs: []
+    # extraLoginArgs: []
     timeoutMs: 180000
   claude:
     enabled: true

@@ -311,6 +311,24 @@ export interface CliListResponse {
   clis: CliToolInfo[];
 }
 
+export interface CliBridgeOpenAIModelItem {
+  id: string;
+  object: string;
+  owned_by: string;
+}
+
+export interface CliBridgeModelItem {
+  id: string;
+  driver: string;
+  model: string | null;
+}
+
+export interface CliBridgeModelsResponse {
+  object: 'list';
+  data: CliBridgeOpenAIModelItem[];
+  models: CliBridgeModelItem[];
+}
+
 export interface CliInstallStartResponse {
   jobId: string;
   driver: CliDriverId;

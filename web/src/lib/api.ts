@@ -3,6 +3,7 @@ import type {
   AuthMeResponse,
   CliAccountItem,
   CliAccountStatusCheckResult,
+  CliBridgeModelsResponse,
   CliDriverId,
   CliInstallCancelResponse,
   CliInstallStartResponse,
@@ -416,6 +417,10 @@ export function refreshCliTools(signal?: AbortSignal): Promise<CliListResponse> 
     method: 'POST',
     signal,
   });
+}
+
+export function listCliBridgeModels(signal?: AbortSignal): Promise<CliBridgeModelsResponse> {
+  return apiRequest<CliBridgeModelsResponse>('/admin/cli-bridge/models', { signal });
 }
 
 export function startCliInstall(driver: CliDriverId): Promise<CliInstallStartResponse> {

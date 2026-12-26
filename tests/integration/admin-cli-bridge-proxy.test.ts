@@ -311,4 +311,135 @@ describe('ai-gateway thin admin proxy (/admin/cli-bridge/*)', () => {
     }
     expect(upstreamAborted).toBe(true);
   });
+
+  it('proxies GET /admin/cli-bridge/models to /v1/models with normalized driver/model entries and enforces admin auth', async () => {
+    const seenRequests: Array<{
+      url: string;
+      method: string;
+      auth: string | undefined;
+      cookie: string | undefined;
+    }> = [];
+
+    const mock = await startMockBridge((url, method, reqHeaders, _body, res) => {
+      seenRequests.push({
+        url,
+        method,
+        auth: typeof reqHeaders.authorization === 'string' ? reqHeaders.authorization : undefined,
+        cookie: typeof reqHeaders.cookie === 'string' ? reqHeaders.cookie : undefined,
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          object: 'list',
+          data: [
+            { id: 'agy', object: 'model', owned_by: 'cli-bridge:agy' },
+            { id: 'agy/gemini-2.5-pro', object: 'model', owned_by: 'cli-bridge:agy' },
+            { id: 'claude', object: 'model', owned_by: 'cli-bridge:claude' },
+            { id: 'claude/sonnet', object: 'model', owned_by: 'cli-bridge:claude' },
+            {
+              id: 'opencode/anthropic/claude-3-5-sonnet',
+              object: 'model',
+              owned_by: 'cli-bridge:opencode',
+            },
+            { id: 'claude/sonnet', object: 'model', owned_by: 'cli-bridge:claude' },
+          ],
+        }),
+      );
+    });
+
+    const { app } = setupGateway({
+      runtimeBridgeProviderBaseUrl: `${mock.baseUrl}/v1`,
+      runtimeBridgeProviderKey: BRIDGE_KEY,
+    });
+
+    // Unauthenticated -> 401
+    expect((await app.request('/admin/cli-bridge/models')).status).toBe(401);
+
+    // Cookie-authenticated request -> proxies to /v1/models with bridge Bearer token, no cookie forwarded
+    const loginRes = await app.request('/admin/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: ADMIN_KEY }),
+    });
+    const cookie = extractCookiePair(loginRes.headers.get('set-cookie'));
+
+    const res = await app.request('/admin/cli-bridge/models', {
+      headers: { Cookie: cookie },
+    });
+    expect(res.status).toBe(200);
+    expect(seenRequests[0]).toEqual({
+      url: '/v1/models',
+      method: 'GET',
+      auth: `Bearer ${BRIDGE_KEY}`,
+      cookie: undefined,
+    });
+
+    const payload = (await res.json()) as {
+      object: string;
+      data: Array<{ id: string; object: string; owned_by: string }>;
+      models: Array<{ id: string; driver: string; model: string | null }>;
+    };
+    expect(payload.object).toBe('list');
+    expect(payload.data).toHaveLength(5);
+    expect(payload.models).toEqual([
+      { id: 'agy', driver: 'agy', model: null },
+      { id: 'agy/gemini-2.5-pro', driver: 'agy', model: 'gemini-2.5-pro' },
+      { id: 'claude', driver: 'claude', model: null },
+      { id: 'claude/sonnet', driver: 'claude', model: 'sonnet' },
+      {
+        id: 'opencode/anthropic/claude-3-5-sonnet',
+        driver: 'opencode',
+        model: 'anthropic/claude-3-5-sonnet',
+      },
+    ]);
+  });
+
+  it('returns clean 503 offline and 502 upstream errors for GET /admin/cli-bridge/models', async () => {
+    // 1) Offline bridge -> 503 cli_bridge_offline
+    const offlineFetch: typeof fetch = async () => {
+      throw new TypeError('fetch failed: ECONNREFUSED');
+    };
+    const { app: offlineApp } = setupGateway({
+      cliBridgeUrl: 'http://127.0.0.1:19999',
+      fetchImpl: offlineFetch,
+    });
+    const offlineRes = await offlineApp.request('/admin/cli-bridge/models', {
+      headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+    });
+    expect(offlineRes.status).toBe(503);
+    const offlineBody = (await offlineRes.json()) as { error: { code: string } };
+    expect(offlineBody.error.code).toBe('cli_bridge_offline');
+
+    // 2) Upstream returns non-JSON 502 HTML -> clean 502 JSON error
+    const htmlErrMock = await startMockBridge((_url, _method, _headers, _body, res) => {
+      res.writeHead(502, { 'Content-Type': 'text/html' });
+      res.end('<html><body>Bad Gateway</body></html>');
+    });
+    const { app: htmlErrApp } = setupGateway({
+      cliBridgeUrl: htmlErrMock.baseUrl,
+      cliBridgeApiKey: BRIDGE_KEY,
+    });
+    const htmlErrRes = await htmlErrApp.request('/admin/cli-bridge/models', {
+      headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+    });
+    expect(htmlErrRes.status).toBe(502);
+    const htmlErrBody = (await htmlErrRes.json()) as { error: { code: string } };
+    expect(htmlErrBody.error.code).toBe('cli_bridge_upstream_error');
+
+    // 3) Upstream returns invalid 200 JSON payload -> clean 502 JSON error
+    const badJsonMock = await startMockBridge((_url, _method, _headers, _body, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ unexpected: true }));
+    });
+    const { app: badJsonApp } = setupGateway({
+      cliBridgeUrl: badJsonMock.baseUrl,
+      cliBridgeApiKey: BRIDGE_KEY,
+    });
+    const badJsonRes = await badJsonApp.request('/admin/cli-bridge/models', {
+      headers: { Authorization: `Bearer ${ADMIN_KEY}` },
+    });
+    expect(badJsonRes.status).toBe(502);
+    const badJsonBody = (await badJsonRes.json()) as { error: { code: string } };
+    expect(badJsonBody.error.code).toBe('cli_bridge_invalid_response');
+  });
 });

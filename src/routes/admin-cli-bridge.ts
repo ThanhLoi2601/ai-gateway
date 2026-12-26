@@ -26,6 +26,70 @@ interface ResolvedBridgeTarget {
   apiKey: string | undefined;
 }
 
+interface BridgeOpenAIModelItem {
+  id: string;
+  object: string;
+  owned_by: string;
+}
+
+interface NormalizedCliBridgeModel {
+  id: string;
+  driver: string;
+  model: string | null;
+}
+
+function parseBridgeModelItem(item: unknown): {
+  raw: BridgeOpenAIModelItem;
+  normalized: NormalizedCliBridgeModel;
+} | null {
+  if (!item || typeof item !== 'object') {
+    return null;
+  }
+  const record = item as Record<string, unknown>;
+  if (typeof record.id !== 'string') {
+    return null;
+  }
+  const id = record.id.trim();
+  if (id.length === 0) {
+    return null;
+  }
+  const object =
+    typeof record.object === 'string' && record.object.trim().length > 0 ? record.object : 'model';
+  const ownedBy = typeof record.owned_by === 'string' ? record.owned_by.trim() : '';
+
+  const slashIdx = id.indexOf('/');
+  const head = slashIdx >= 0 ? id.slice(0, slashIdx) : id;
+  const atIdx = head.indexOf('@');
+  const headDriver = (atIdx >= 0 ? head.slice(0, atIdx) : head).trim();
+
+  let driver = headDriver;
+  if (ownedBy.startsWith('cli-bridge:')) {
+    const fromOwnedBy = ownedBy.slice('cli-bridge:'.length).trim();
+    if (fromOwnedBy.length > 0) {
+      driver = fromOwnedBy;
+    }
+  }
+
+  let model: string | null = null;
+  if (slashIdx >= 0) {
+    const suffix = id.slice(slashIdx + 1).trim();
+    model = suffix.length > 0 ? suffix : null;
+  }
+
+  return {
+    raw: {
+      id,
+      object,
+      owned_by: ownedBy || `cli-bridge:${driver}`,
+    },
+    normalized: {
+      id,
+      driver,
+      model,
+    },
+  };
+}
+
 function normalizeBridgeBaseUrl(rawUrl: string): string {
   const withoutTrailingSlash = rawUrl.trim().replace(/\/+$/, '');
   return withoutTrailingSlash.replace(/\/v1$/i, '').replace(/\/+$/, '');
@@ -355,6 +419,129 @@ export function createAdminCliBridgeRoutes(
 
   router.get('/clis', (c) => proxyJson(c, 'GET', '/admin/clis'));
   router.post('/clis/refresh', (c) => proxyJson(c, 'POST', '/admin/clis/refresh'));
+
+  router.get('/models', async (c) => {
+    const target = resolveBridgeTarget(
+      options.runtime,
+      options.cliBridgeUrl,
+      options.cliBridgeApiKey,
+    );
+    const fullUrl = `${target.baseUrl}/v1/models`;
+
+    const upstreamController = new AbortController();
+    const clientSignal = c.req.raw.signal;
+    const onClientAbort = (): void => {
+      upstreamController.abort(clientSignal.reason);
+    };
+    if (clientSignal.aborted) {
+      return new Response(null, { status: 499 });
+    }
+    clientSignal.addEventListener('abort', onClientAbort, { once: true });
+
+    const timeoutTimer = setTimeout(() => {
+      upstreamController.abort(new Error('CLI Bridge request timeout'));
+    }, requestTimeoutMs);
+    if (typeof timeoutTimer.unref === 'function') {
+      timeoutTimer.unref();
+    }
+
+    try {
+      const upstreamRes = await fetchImpl(fullUrl, {
+        method: 'GET',
+        headers: buildUpstreamHeaders(c, target.apiKey, { accept: 'application/json' }),
+        signal: upstreamController.signal,
+      });
+
+      const responseBody = await upstreamRes.text();
+
+      if (!upstreamRes.ok) {
+        try {
+          const parsedErr: unknown = JSON.parse(responseBody);
+          if (parsedErr && typeof parsedErr === 'object') {
+            return new Response(responseBody, {
+              status: upstreamRes.status,
+              headers: {
+                'Content-Type':
+                  upstreamRes.headers.get('content-type') ?? 'application/json; charset=utf-8',
+              },
+            });
+          }
+        } catch {
+          // Non-JSON upstream error body; fall through to clean 502 JSON error.
+        }
+        return sendErrorResponse(c, 502, {
+          message: `CLI Bridge returned HTTP ${upstreamRes.status} from /v1/models.`,
+          type: 'api_error',
+          code: 'cli_bridge_upstream_error',
+        });
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(responseBody);
+      } catch {
+        return sendErrorResponse(c, 502, {
+          message: 'CLI Bridge returned an invalid JSON payload from /v1/models.',
+          type: 'api_error',
+          code: 'cli_bridge_invalid_response',
+        });
+      }
+
+      if (!parsed || typeof parsed !== 'object') {
+        return sendErrorResponse(c, 502, {
+          message: 'CLI Bridge returned an invalid models payload.',
+          type: 'api_error',
+          code: 'cli_bridge_invalid_response',
+        });
+      }
+
+      const record = parsed as Record<string, unknown>;
+      const sourceItems = Array.isArray(record.data)
+        ? record.data
+        : Array.isArray(record.models)
+          ? record.models
+          : null;
+
+      if (!sourceItems) {
+        return sendErrorResponse(c, 502, {
+          message: 'CLI Bridge models payload is missing a data array.',
+          type: 'api_error',
+          code: 'cli_bridge_invalid_response',
+        });
+      }
+
+      const data: BridgeOpenAIModelItem[] = [];
+      const models: NormalizedCliBridgeModel[] = [];
+      const seen = new Set<string>();
+
+      for (const item of sourceItems) {
+        const parsedItem = parseBridgeModelItem(item);
+        if (!parsedItem || seen.has(parsedItem.normalized.id)) {
+          continue;
+        }
+        seen.add(parsedItem.normalized.id);
+        data.push(parsedItem.raw);
+        models.push(parsedItem.normalized);
+      }
+
+      return c.json(
+        {
+          object: 'list',
+          data,
+          models,
+        },
+        200,
+      );
+    } catch {
+      if (clientSignal.aborted) {
+        return new Response(null, { status: 499 });
+      }
+      return offlineResponse(c, target.baseUrl);
+    } finally {
+      clearTimeout(timeoutTimer);
+      clientSignal.removeEventListener('abort', onClientAbort);
+    }
+  });
 
   router.post('/clis/:driver/install', (c) => {
     const driver = c.req.param('driver');

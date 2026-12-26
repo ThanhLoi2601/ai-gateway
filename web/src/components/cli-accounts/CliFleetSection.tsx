@@ -1,4 +1,5 @@
 import {
+  ArrowUpRight,
   Download,
   ExternalLink,
   Info,
@@ -8,7 +9,8 @@ import {
   RefreshCw,
   Terminal,
 } from 'lucide-react';
-import { memo } from 'react';
+import { type MouseEvent, memo } from 'react';
+import { buildUseInAliasHref } from '../../lib/cli-model-target';
 import type { CliDriverId, CliToolInfo } from '../../lib/types';
 import { Badge } from '../Badge';
 import { CopyButton } from './CopyButton';
@@ -41,6 +43,7 @@ interface CliToolCardProps {
   onSignIn: (cli: CliToolInfo) => void;
   onInstall: (cli: CliToolInfo) => void;
   onViewJob: (cli: CliToolInfo) => void;
+  onUseInAlias?: (modelString: string) => void;
 }
 
 const CliToolCard = memo(function CliToolCard({
@@ -50,12 +53,29 @@ const CliToolCard = memo(function CliToolCard({
   onSignIn,
   onInstall,
   onViewJob,
+  onUseInAlias,
 }: CliToolCardProps) {
   const isDetected = cli.status === 'detected';
   const isManual = cli.installMethod === 'manual';
   const isInstalling = Boolean(cli.activeJobId);
   const hasSignedInAccount = cli.accounts.authenticated >= 1;
   const suggestedModel = SUGGESTED_MODEL_BY_DRIVER[cli.driver];
+  const useInAliasHref = buildUseInAliasHref(suggestedModel);
+
+  const handleUseInAliasClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (
+      !onUseInAlias ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    onUseInAlias(suggestedModel);
+  };
 
   const accentBorder = isInstalling
     ? 'border-t-[#1d4ed8]'
@@ -130,45 +150,58 @@ const CliToolCard = memo(function CliToolCard({
             <span>View install logs</span>
           </button>
         ) : isDetected ? (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onSignIn(cli)}
-              disabled={signingIn || Boolean(cli.disabled)}
-              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-2 text-xs font-medium text-white hover:bg-[#1e40af] disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {signingIn ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  <span>Starting...</span>
-                </>
-              ) : hasSignedInAccount ? (
-                <>
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Add account</span>
-                </>
-              ) : (
-                <>
-                  <LogIn className="h-3.5 w-3.5" />
-                  <span>Sign in</span>
-                </>
-              )}
-            </button>
-
-            {!isManual ? (
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => onInstall(cli)}
-                disabled={startingInstall}
-                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#cbd2df] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#eff1f5] disabled:opacity-50"
+                onClick={() => onSignIn(cli)}
+                disabled={signingIn || Boolean(cli.disabled)}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-2 text-xs font-medium text-white hover:bg-[#1e40af] disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {startingInstall ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                {signingIn ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Starting...</span>
+                  </>
+                ) : hasSignedInAccount ? (
+                  <>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Add account</span>
+                  </>
                 ) : (
-                  <RefreshCw className="h-3.5 w-3.5" />
+                  <>
+                    <LogIn className="h-3.5 w-3.5" />
+                    <span>Sign in</span>
+                  </>
                 )}
-                <span>Update</span>
               </button>
+
+              {!isManual ? (
+                <button
+                  type="button"
+                  onClick={() => onInstall(cli)}
+                  disabled={startingInstall}
+                  className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#cbd2df] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#eff1f5] disabled:opacity-50"
+                >
+                  {startingInstall ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>Update</span>
+                </button>
+              ) : null}
+            </div>
+
+            {!cli.disabled ? (
+              <a
+                href={useInAliasHref}
+                onClick={handleUseInAliasClick}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#e2e6ee] bg-[#f7f8fa] px-3 py-1.5 text-xs font-medium text-[#111827] transition-colors hover:border-[#1d4ed8] hover:bg-[#eff6ff] hover:text-[#1d4ed8]"
+              >
+                <span>Use in alias</span>
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </a>
             ) : null}
           </div>
         ) : isManual ? (
@@ -219,6 +252,7 @@ export interface CliFleetSectionProps {
   onSignIn: (cli: CliToolInfo) => void;
   onInstall: (cli: CliToolInfo) => void;
   onViewJob: (cli: CliToolInfo) => void;
+  onUseInAlias?: (modelString: string) => void;
 }
 
 export function CliFleetSection({
@@ -228,6 +262,7 @@ export function CliFleetSection({
   onSignIn,
   onInstall,
   onViewJob,
+  onUseInAlias,
 }: CliFleetSectionProps) {
   return (
     <section aria-label="Coding CLIs" className="space-y-3">
@@ -243,6 +278,7 @@ export function CliFleetSection({
             onSignIn={onSignIn}
             onInstall={onInstall}
             onViewJob={onViewJob}
+            onUseInAlias={onUseInAlias}
           />
         ))}
       </div>

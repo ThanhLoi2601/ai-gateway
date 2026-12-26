@@ -97,10 +97,12 @@ export function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  const handleNavigate = useCallback((nextRoute: NavRoute) => {
-    const targetPath = ROUTE_PATHS[nextRoute];
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath);
+  const handleNavigate = useCallback((nextRoute: NavRoute, search?: string) => {
+    const basePath = ROUTE_PATHS[nextRoute];
+    const normalizedSearch = search ? (search.startsWith('?') ? search : `?${search}`) : '';
+    const targetUrl = `${basePath}${normalizedSearch}`;
+    if (`${window.location.pathname}${window.location.search}` !== targetUrl) {
+      window.history.pushState(null, '', targetUrl);
     }
     setRoute(nextRoute);
   }, []);
@@ -136,9 +138,9 @@ export function App() {
   if (route === 'keys') {
     pageNode = <VirtualKeysPage />;
   } else if (route === 'providers') {
-    pageNode = <ProvidersPage />;
+    pageNode = <ProvidersPage onNavigate={handleNavigate} />;
   } else if (route === 'cli-accounts') {
-    pageNode = <CliAccountsPage />;
+    pageNode = <CliAccountsPage onNavigate={handleNavigate} />;
   } else if (route === 'logs') {
     pageNode = <LogsPage />;
   } else if (route === 'playground') {

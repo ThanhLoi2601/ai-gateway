@@ -14,11 +14,16 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, type BadgeVariant } from '../components/Badge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
+import type { NavRoute } from '../components/Shell';
+import {
+  type CliBridgeCatalogState,
+  CliTargetPicker,
+} from '../components/providers/CliTargetPicker';
 import {
   ApiError,
   createAlias,
@@ -28,6 +33,9 @@ import {
   deleteCredential,
   deleteProvider,
   listAliases,
+  listCliAccounts,
+  listCliBridgeModels,
+  listCliTools,
   listCredentials,
   listPresets,
   listProviders,
@@ -36,6 +44,13 @@ import {
   patchProvider,
   testCredential,
 } from '../lib/api';
+import {
+  type ProvidersDeepLink,
+  isCliBridgeProvider,
+  parseCliModelTarget,
+  parseProvidersDeepLink,
+  suggestAliasNameFromCliModel,
+} from '../lib/cli-model-target';
 import { formatCooldownRemaining, formatMs } from '../lib/format';
 import type {
   AliasItem,
@@ -94,8 +109,42 @@ function headerRowsToObject(rows: HeaderRow[]): Record<string, string> | null {
   return Object.keys(result).length > 0 ? result : null;
 }
 
-export function ProvidersPage() {
-  const [activeTab, setActiveTab] = useState<SubTab>('providers');
+const INITIAL_CLI_CATALOG: CliBridgeCatalogState = {
+  loading: false,
+  loaded: false,
+  offline: false,
+  errorMessage: null,
+  clis: [],
+  accounts: [],
+  models: [],
+};
+
+export interface ProvidersPageProps {
+  onNavigate?: (route: NavRoute, search?: string) => void;
+}
+
+export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
+  const initialDeepLinkRef = useRef<ProvidersDeepLink | null>(null);
+  const deepLinkInitializedRef = useRef(false);
+  if (!deepLinkInitializedRef.current) {
+    deepLinkInitializedRef.current = true;
+    const parsed = parseProvidersDeepLink(window.location.search);
+    if (parsed) {
+      initialDeepLinkRef.current = parsed;
+      window.history.replaceState(null, '', window.location.pathname);
+    }
+  }
+
+  const [activeTab, setActiveTab] = useState<SubTab>(() => {
+    const link = initialDeepLinkRef.current;
+    if (link?.tab) {
+      return link.tab;
+    }
+    if (link?.newAliasProvider || link?.newAliasModel) {
+      return 'aliases';
+    }
+    return 'providers';
+  });
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [credentials, setCredentials] = useState<CredentialItem[]>([]);
   const [aliases, setAliases] = useState<AliasItem[]>([]);
@@ -159,6 +208,12 @@ export function ProvidersPage() {
   const [deleteAliasTarget, setDeleteAliasTarget] = useState<AliasItem | null>(null);
   const [deleteAliasBusy, setDeleteAliasBusy] = useState(false);
 
+  // Live CLI Bridge catalog for visual alias target picker
+  const [cliCatalog, setCliCatalog] = useState<CliBridgeCatalogState>(INITIAL_CLI_CATALOG);
+  const [cliCatalogReloadSeq, setCliCatalogReloadSeq] = useState(0);
+  const cliCatalogSessionLoadedRef = useRef(false);
+  const lastFetchedReloadSeqRef = useRef(-1);
+
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setErrorMessage(null);
@@ -177,6 +232,39 @@ export function ProvidersPage() {
       setAliases(aliasRes);
       setPresets(presetRes);
       setNowMs(Date.now());
+
+      const pendingLink = initialDeepLinkRef.current;
+      if (pendingLink && (pendingLink.newAliasProvider || pendingLink.newAliasModel)) {
+        initialDeepLinkRef.current = null;
+        const requestedProvider = pendingLink.newAliasProvider ?? 'host-cli-bridge';
+        const requestedModel = pendingLink.newAliasModel ?? '';
+        const matchedProvider =
+          provRes.find((item) => item.id === requestedProvider)?.id ??
+          (requestedProvider === 'host-cli-bridge'
+            ? provRes.find((item) => isCliBridgeProvider(item.id, item))?.id
+            : undefined) ??
+          requestedProvider;
+        const suggestedAlias = requestedModel
+          ? suggestAliasNameFromCliModel(
+              requestedModel,
+              aliasRes.map((item) => item.alias),
+            )
+          : '';
+        setActiveTab('aliases');
+        setEditingAlias(null);
+        setAliasName(suggestedAlias);
+        setAliasDescription('');
+        setAliasIsActive(true);
+        setAliasTargets([
+          {
+            rowId: nextRowId('tgt'),
+            provider: matchedProvider,
+            model: requestedModel,
+          },
+        ]);
+        setAliasError(null);
+        setAliasModalOpen(true);
+      }
     } catch (error) {
       if (signal?.aborted) {
         return;
@@ -225,6 +313,101 @@ export function ProvidersPage() {
     }
     return map;
   }, [providers]);
+
+  const hasCliBridgeTarget = useMemo(
+    () =>
+      aliasTargets.some((target) =>
+        isCliBridgeProvider(target.provider, providerMap.get(target.provider)),
+      ),
+    [aliasTargets, providerMap],
+  );
+
+  // Reset live CLI catalog session flag when the Alias modal closes so next open fetches fresh data.
+  useEffect(() => {
+    if (!aliasModalOpen) {
+      cliCatalogSessionLoadedRef.current = false;
+      lastFetchedReloadSeqRef.current = -1;
+    }
+  }, [aliasModalOpen]);
+
+  // Fetch /clis, /accounts, /models in parallel once per Alias modal open when a CLI Bridge target is present.
+  useEffect(() => {
+    if (!aliasModalOpen || !hasCliBridgeTarget) {
+      return;
+    }
+    if (
+      cliCatalogSessionLoadedRef.current &&
+      lastFetchedReloadSeqRef.current === cliCatalogReloadSeq
+    ) {
+      return;
+    }
+    cliCatalogSessionLoadedRef.current = true;
+    lastFetchedReloadSeqRef.current = cliCatalogReloadSeq;
+    const controller = new AbortController();
+    let completed = false;
+
+    setCliCatalog((prev) => ({
+      ...prev,
+      loading: true,
+      errorMessage: null,
+    }));
+
+    void (async () => {
+      const [clisResult, accountsResult, modelsResult] = await Promise.allSettled([
+        listCliTools(controller.signal),
+        listCliAccounts(undefined, controller.signal),
+        listCliBridgeModels(controller.signal),
+      ]);
+
+      if (controller.signal.aborted) {
+        return;
+      }
+
+      completed = true;
+      const rejectedErrors = [clisResult, accountsResult, modelsResult]
+        .filter((res): res is PromiseRejectedResult => res.status === 'rejected')
+        .map((res) => res.reason);
+
+      const offlineError = rejectedErrors.find(
+        (err) => err instanceof ApiError && err.status === 503 && err.code === 'cli_bridge_offline',
+      );
+      const coreOffline =
+        Boolean(offlineError) ||
+        (clisResult.status === 'rejected' && accountsResult.status === 'rejected');
+
+      setCliCatalog({
+        loading: false,
+        loaded: true,
+        offline: coreOffline,
+        errorMessage: coreOffline
+          ? offlineError instanceof ApiError
+            ? offlineError.message
+            : 'Host CLI Bridge is offline — enter target string manually.'
+          : null,
+        clis: clisResult.status === 'fulfilled' ? clisResult.value.clis : [],
+        accounts: accountsResult.status === 'fulfilled' ? accountsResult.value : [],
+        models: modelsResult.status === 'fulfilled' ? modelsResult.value.models : [],
+      });
+    })();
+
+    return () => {
+      controller.abort();
+      if (!completed) {
+        cliCatalogSessionLoadedRef.current = false;
+        lastFetchedReloadSeqRef.current = -1;
+      }
+    };
+  }, [aliasModalOpen, hasCliBridgeTarget, cliCatalogReloadSeq]);
+
+  const handleRetryCliCatalog = useCallback(() => {
+    cliCatalogSessionLoadedRef.current = false;
+    setCliCatalogReloadSeq((seq) => seq + 1);
+  }, []);
+
+  const handleNavigateCliAccounts = useCallback(() => {
+    setAliasModalOpen(false);
+    onNavigate?.('cli-accounts');
+  }, [onNavigate]);
 
   const filteredCredentials = useMemo(() => {
     if (!credFilterProvider) {
@@ -1700,7 +1883,7 @@ export function ProvidersPage() {
         onClose={() => setAliasModalOpen(false)}
         title={editingAlias ? `Edit alias: ${editingAlias.alias}` : 'Create model alias'}
         description="Targets are tried in top-to-bottom order before the first response byte."
-        size="lg"
+        size="xl"
         footer={
           <>
             <button
@@ -1780,87 +1963,143 @@ export function ProvidersPage() {
               </button>
             </div>
 
-            <div className="space-y-2">
-              {aliasTargets.map((target, idx) => (
-                <div
-                  key={target.rowId}
-                  className="flex flex-wrap items-center gap-2 rounded-lg border border-[#e2e6ee] bg-[#f7f8fa] p-2 sm:flex-nowrap"
-                >
-                  <span className="tabular-nums-strict inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-white text-xs font-semibold text-[#4b5563] ring-1 ring-[#e2e6ee]">
-                    {idx + 1}
-                  </span>
-                  <select
-                    aria-label={`Target ${idx + 1} provider`}
-                    value={target.provider}
-                    onChange={(event) =>
-                      setAliasTargets((prev) =>
-                        prev.map((item) =>
-                          item.rowId === target.rowId
-                            ? { ...item, provider: event.target.value }
-                            : item,
-                        ),
-                      )
-                    }
-                    className="w-40 rounded-md border border-[#cbd2df] bg-white px-2.5 py-1.5 text-xs text-[#111827]"
+            <div className="space-y-2.5">
+              {aliasTargets.map((target, idx) => {
+                const selectedProviderObj = providerMap.get(target.provider);
+                const isBridgeTarget = isCliBridgeProvider(target.provider, selectedProviderObj);
+                const providerIsActive = activeProviders.some((p) => p.id === target.provider);
+
+                return (
+                  <div
+                    key={target.rowId}
+                    className="rounded-lg border border-[#e2e6ee] bg-[#f7f8fa] p-2.5"
                   >
-                    <option value="">Select provider</option>
-                    {activeProviders.map((prov) => (
-                      <option key={prov.id} value={prov.id}>
-                        {prov.id}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    aria-label={`Target ${idx + 1} model`}
-                    value={target.model}
-                    onChange={(event) =>
-                      setAliasTargets((prev) =>
-                        prev.map((item) =>
-                          item.rowId === target.rowId
-                            ? { ...item, model: event.target.value }
-                            : item,
-                        ),
-                      )
-                    }
-                    placeholder="Upstream model ID"
-                    className="font-mono-code min-w-[160px] flex-1 rounded-md border border-[#cbd2df] bg-white px-2.5 py-1.5 text-xs text-[#111827]"
-                  />
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      disabled={idx === 0}
-                      onClick={() => moveAliasTarget(idx, -1)}
-                      aria-label={`Move target ${idx + 1} up`}
-                      className="rounded-md border border-[#cbd2df] bg-white p-1.5 text-[#4b5563] hover:bg-[#eff1f5] disabled:opacity-30"
-                    >
-                      <ArrowUp className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={idx === aliasTargets.length - 1}
-                      onClick={() => moveAliasTarget(idx, 1)}
-                      aria-label={`Move target ${idx + 1} down`}
-                      className="rounded-md border border-[#cbd2df] bg-white p-1.5 text-[#4b5563] hover:bg-[#eff1f5] disabled:opacity-30"
-                    >
-                      <ArrowDown className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={aliasTargets.length <= 1}
-                      onClick={() =>
-                        setAliasTargets((prev) =>
-                          prev.filter((item) => item.rowId !== target.rowId),
-                        )
-                      }
-                      aria-label={`Remove target ${idx + 1}`}
-                      className="rounded-md border border-[#e2e6ee] bg-white p-1.5 text-[#6b7280] hover:bg-[#fef2f2] hover:text-[#b91c1c] disabled:opacity-30"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+                      <span className="tabular-nums-strict inline-flex h-6 w-6 shrink-0 items-center justify-center rounded bg-white text-xs font-semibold text-[#4b5563] ring-1 ring-[#e2e6ee]">
+                        {idx + 1}
+                      </span>
+                      <select
+                        aria-label={`Target ${idx + 1} provider`}
+                        value={target.provider}
+                        onChange={(event) => {
+                          const nextProviderId = event.target.value;
+                          const nextProviderObj = providerMap.get(nextProviderId);
+                          const nextIsBridge = isCliBridgeProvider(nextProviderId, nextProviderObj);
+                          setAliasTargets((prev) =>
+                            prev.map((item) => {
+                              if (item.rowId !== target.rowId) {
+                                return item;
+                              }
+                              const nextModel =
+                                nextIsBridge &&
+                                item.model.trim().length > 0 &&
+                                parseCliModelTarget(item.model) === null
+                                  ? ''
+                                  : item.model;
+                              return { ...item, provider: nextProviderId, model: nextModel };
+                            }),
+                          );
+                        }}
+                        className="w-44 rounded-md border border-[#cbd2df] bg-white px-2.5 py-1.5 text-xs text-[#111827]"
+                      >
+                        <option value="">Select provider</option>
+                        {activeProviders.map((prov) => (
+                          <option key={prov.id} value={prov.id}>
+                            {prov.id}
+                          </option>
+                        ))}
+                        {target.provider && !providerIsActive ? (
+                          <option value={target.provider}>
+                            {target.provider} (not configured/inactive)
+                          </option>
+                        ) : null}
+                      </select>
+
+                      {!isBridgeTarget ? (
+                        <input
+                          type="text"
+                          aria-label={`Target ${idx + 1} model`}
+                          value={target.model}
+                          onChange={(event) =>
+                            setAliasTargets((prev) =>
+                              prev.map((item) =>
+                                item.rowId === target.rowId
+                                  ? { ...item, model: event.target.value }
+                                  : item,
+                              ),
+                            )
+                          }
+                          placeholder="Upstream model ID"
+                          className="font-mono-code min-w-[160px] flex-1 rounded-md border border-[#cbd2df] bg-white px-2.5 py-1.5 text-xs text-[#111827]"
+                        />
+                      ) : (
+                        <div className="min-w-0 flex-1 text-xs text-[#6b7280]">
+                          {!providerIsActive ? (
+                            <span className="text-[#b45309]">
+                              Add or enable the{' '}
+                              <code className="font-mono-code">{target.provider}</code> provider in
+                              the Providers tab to route traffic.
+                            </span>
+                          ) : (
+                            <span>Select CLI, account, and model below</span>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          onClick={() => moveAliasTarget(idx, -1)}
+                          aria-label={`Move target ${idx + 1} up`}
+                          className="rounded-md border border-[#cbd2df] bg-white p-1.5 text-[#4b5563] hover:bg-[#eff1f5] disabled:opacity-30"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === aliasTargets.length - 1}
+                          onClick={() => moveAliasTarget(idx, 1)}
+                          aria-label={`Move target ${idx + 1} down`}
+                          className="rounded-md border border-[#cbd2df] bg-white p-1.5 text-[#4b5563] hover:bg-[#eff1f5] disabled:opacity-30"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={aliasTargets.length <= 1}
+                          onClick={() =>
+                            setAliasTargets((prev) =>
+                              prev.filter((item) => item.rowId !== target.rowId),
+                            )
+                          }
+                          aria-label={`Remove target ${idx + 1}`}
+                          className="rounded-md border border-[#e2e6ee] bg-white p-1.5 text-[#6b7280] hover:bg-[#fef2f2] hover:text-[#b91c1c] disabled:opacity-30"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {isBridgeTarget ? (
+                      <CliTargetPicker
+                        rowIndex={idx}
+                        value={target.model}
+                        catalog={cliCatalog}
+                        onChange={(nextModel) =>
+                          setAliasTargets((prev) =>
+                            prev.map((item) =>
+                              item.rowId === target.rowId ? { ...item, model: nextModel } : item,
+                            ),
+                          )
+                        }
+                        onRetryCatalog={handleRetryCliCatalog}
+                        onNavigateCliAccounts={onNavigate ? handleNavigateCliAccounts : undefined}
+                      />
+                    ) : null}
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 

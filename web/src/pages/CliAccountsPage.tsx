@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  ArrowUpRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -14,10 +15,20 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { type FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type FormEvent,
+  type MouseEvent as ReactMouseEvent,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { Badge, type BadgeVariant } from '../components/Badge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/EmptyState';
+import type { NavRoute } from '../components/Shell';
 import { CliFleetSection } from '../components/cli-accounts/CliFleetSection';
 import { CliOfflineBanner } from '../components/cli-accounts/CliOfflineBanner';
 import { CopyButton } from '../components/cli-accounts/CopyButton';
@@ -41,6 +52,7 @@ import {
   startCliInstall,
 } from '../lib/api';
 import { ACCOUNT_LABEL_REGEX, generateNextAccountLabel } from '../lib/cli-accounts';
+import { buildUseInAliasHref, buildUseInAliasSearch } from '../lib/cli-model-target';
 import { formatCooldownRemaining, formatRelativeTime } from '../lib/format';
 import type { CliAccountItem, CliAccountStatus, CliDriverId, CliToolInfo } from '../lib/types';
 
@@ -82,6 +94,7 @@ interface AccountRowProps {
   onOpenLogin: (account: CliAccountItem) => void;
   onCheckStatus: (account: CliAccountItem) => void;
   onRequestDelete: (account: CliAccountItem) => void;
+  onUseInAlias?: (modelString: string) => void;
 }
 
 const AccountRow = memo(function AccountRow({
@@ -94,6 +107,7 @@ const AccountRow = memo(function AccountRow({
   onOpenLogin,
   onCheckStatus,
   onRequestDelete,
+  onUseInAlias,
 }: AccountRowProps) {
   const [editing, setEditing] = useState(false);
   const [draftLabel, setDraftLabel] = useState(account.label);
@@ -109,7 +123,24 @@ const AccountRow = memo(function AccountRow({
   }, [editing]);
 
   const pinnedModel = `${account.driver}@${account.label}`;
+  const isReadyForAlias = account.status === 'authenticated' && account.isActive;
+  const useInAliasHref = buildUseInAliasHref(pinnedModel);
   const authBadge = AUTH_BADGE[account.status];
+
+  const handleUseInAliasClick = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    if (
+      !onUseInAlias ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    onUseInAlias(pinnedModel);
+  };
   const inCooldown = account.cooldownUntil !== null && account.cooldownUntil > nowMs;
   const loginLabel = account.activeLoginSessionId
     ? 'Resume'
@@ -278,6 +309,17 @@ const AccountRow = memo(function AccountRow({
 
       <td className="px-4 py-3.5">
         <div className="flex items-center justify-end gap-1.5">
+          {isReadyForAlias ? (
+            <a
+              href={useInAliasHref}
+              onClick={handleUseInAliasClick}
+              className="inline-flex items-center gap-1 rounded-md border border-[#cbd2df] bg-white px-2.5 py-1.5 text-xs font-medium text-[#111827] transition-colors hover:border-[#1d4ed8] hover:bg-[#eff6ff] hover:text-[#1d4ed8]"
+            >
+              <span>Use in alias</span>
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </a>
+          ) : null}
+
           <button
             type="button"
             onClick={() => onOpenLogin(account)}
@@ -312,7 +354,11 @@ const AccountRow = memo(function AccountRow({
   );
 });
 
-export function CliAccountsPage() {
+export interface CliAccountsPageProps {
+  onNavigate?: (route: NavRoute, search?: string) => void;
+}
+
+export function CliAccountsPage({ onNavigate }: CliAccountsPageProps = {}) {
   const [clis, setClis] = useState<CliToolInfo[]>([]);
   const [accounts, setAccounts] = useState<CliAccountItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -520,6 +566,13 @@ export function CliAccountsPage() {
   const handleSilentRefresh = useCallback(() => {
     void loadData({ silent: true });
   }, [loadData]);
+
+  const handleUseInAlias = useCallback(
+    (modelString: string) => {
+      onNavigate?.('providers', buildUseInAliasSearch(modelString));
+    },
+    [onNavigate],
+  );
 
   // 1-click sign-in: auto-generates a unique label, creates the profile silently,
   // and opens LoginAccountModal right away.
@@ -767,6 +820,7 @@ export function CliAccountsPage() {
             onSignIn={(cli) => void handleQuickSignIn(cli)}
             onInstall={(cli) => void handleInstallCli(cli)}
             onViewJob={handleViewInstallJob}
+            onUseInAlias={onNavigate ? handleUseInAlias : undefined}
           />
 
           <section aria-label="Accounts" className="space-y-3">
@@ -924,6 +978,7 @@ export function CliAccountsPage() {
                           onOpenLogin={handleOpenExistingLogin}
                           onCheckStatus={(item) => void handleCheckStatus(item)}
                           onRequestDelete={setDeleteTarget}
+                          onUseInAlias={onNavigate ? handleUseInAlias : undefined}
                         />
                       ))}
                     </tbody>

@@ -1,4 +1,5 @@
 import { notifyUnauthorized, parseApiError } from './api';
+import { validateSafeHttpUrl } from './cli-accounts';
 import type {
   CliAccountItem,
   CliAccountStatus,
@@ -296,11 +297,12 @@ function dispatchLoginFrame(
   }
 
   if (eventName === 'auth_url') {
-    if (typeof record.url === 'string' && record.url.startsWith('https://')) {
+    const safeUrl = typeof record.url === 'string' ? validateSafeHttpUrl(record.url) : null;
+    if (safeUrl) {
       onEvent({
         event: 'auth_url',
         data: {
-          url: record.url,
+          url: safeUrl,
           ts: typeof record.ts === 'number' ? record.ts : Date.now(),
         },
       });

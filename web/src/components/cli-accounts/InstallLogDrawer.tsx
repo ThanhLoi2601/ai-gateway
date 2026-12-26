@@ -60,7 +60,7 @@ export function InstallLogDrawer({ target, onClose, onCompleted }: InstallLogDra
     setDetectedVersion(null);
 
     const controller = new AbortController();
-    let notifiedDone = false;
+    let receivedDone = false;
 
     void streamCliInstallJob(target.jobId, controller.signal, (evt) => {
       if (evt.event === 'log') {
@@ -71,6 +71,8 @@ export function InstallLogDrawer({ target, onClose, onCompleted }: InstallLogDra
       } else if (evt.event === 'status') {
         setStatus(evt.data.status);
       } else if (evt.event === 'done') {
+        const alreadyDone = receivedDone;
+        receivedDone = true;
         setStatus(evt.data.status);
         if (evt.data.error) {
           setErrorMessage(evt.data.error);
@@ -78,20 +80,27 @@ export function InstallLogDrawer({ target, onClose, onCompleted }: InstallLogDra
         if (evt.data.cli.version) {
           setDetectedVersion(evt.data.cli.version);
         }
-        if (!notifiedDone) {
-          notifiedDone = true;
+        if (!alreadyDone) {
           onCompletedRef.current();
         }
       }
-    }).catch((error: unknown) => {
-      if (controller.signal.aborted) {
-        return;
-      }
-      setStatus('failed');
-      setErrorMessage(
-        error instanceof ApiError ? error.message : 'Install log stream disconnected.',
-      );
-    });
+    })
+      .then(() => {
+        if (controller.signal.aborted || receivedDone) {
+          return;
+        }
+        setStatus('failed');
+        setErrorMessage('Connection closed before the installation finished.');
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) {
+          return;
+        }
+        setStatus('failed');
+        setErrorMessage(
+          error instanceof ApiError ? error.message : 'Install log stream disconnected.',
+        );
+      });
 
     return () => {
       controller.abort();
@@ -186,14 +195,14 @@ export function InstallLogDrawer({ target, onClose, onCompleted }: InstallLogDra
 
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[#1e293b] bg-[#0f172a]">
             <div className="flex items-center justify-between border-b border-[#1e293b] px-4 py-2 text-xs text-[#94a3b8]">
-              <span>Install stream (npm prefix)</span>
+              <span>Install output</span>
               <span className="tabular-nums-strict">{logs.length} lines</span>
             </div>
 
             <div className="font-mono-code min-h-0 flex-1 overflow-y-auto p-4 text-xs leading-relaxed">
               {logs.length === 0 ? (
                 <div className="text-[#94a3b8]">
-                  {status === 'running' ? 'Waiting for npm output...' : 'No log lines recorded.'}
+                  {status === 'running' ? 'Waiting for installer output...' : 'No output recorded.'}
                 </div>
               ) : (
                 logs.map((entry, idx) => (

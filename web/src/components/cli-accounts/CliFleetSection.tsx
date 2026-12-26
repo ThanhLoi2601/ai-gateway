@@ -1,9 +1,10 @@
 import {
-  CheckCircle2,
   Download,
   ExternalLink,
   Info,
   Loader2,
+  LogIn,
+  Plus,
   RefreshCw,
   Terminal,
 } from 'lucide-react';
@@ -20,9 +21,24 @@ const SUGGESTED_MODEL_BY_DRIVER: Record<CliDriverId, string> = {
   opencode: 'opencode',
 };
 
+function formatAccountSummary(accounts: CliToolInfo['accounts']): string {
+  if (accounts.authenticated === 0) {
+    return 'Not signed in';
+  }
+  if (accounts.authenticated === 1) {
+    return accounts.healthy === 1 ? '1 account signed in' : '1 account (cooling down)';
+  }
+  if (accounts.healthy < accounts.authenticated) {
+    return `${accounts.healthy} of ${accounts.authenticated} accounts ready`;
+  }
+  return `${accounts.authenticated} accounts signed in`;
+}
+
 interface CliToolCardProps {
   cli: CliToolInfo;
   startingInstall: boolean;
+  signingIn: boolean;
+  onSignIn: (cli: CliToolInfo) => void;
   onInstall: (cli: CliToolInfo) => void;
   onViewJob: (cli: CliToolInfo) => void;
 }
@@ -30,12 +46,15 @@ interface CliToolCardProps {
 const CliToolCard = memo(function CliToolCard({
   cli,
   startingInstall,
+  signingIn,
+  onSignIn,
   onInstall,
   onViewJob,
 }: CliToolCardProps) {
   const isDetected = cli.status === 'detected';
   const isManual = cli.installMethod === 'manual';
   const isInstalling = Boolean(cli.activeJobId);
+  const hasSignedInAccount = cli.accounts.authenticated >= 1;
   const suggestedModel = SUGGESTED_MODEL_BY_DRIVER[cli.driver];
 
   const accentBorder = isInstalling
@@ -54,8 +73,11 @@ const CliToolCard = memo(function CliToolCard({
             <h3 className="truncate text-sm font-semibold text-[#111827]">{cli.displayName}</h3>
             {cli.disabled ? <Badge variant="warning">Disabled</Badge> : null}
           </div>
-          <p className="mt-0.5 truncate text-xs text-[#6b7280]">
-            {cli.packageName ?? 'Manual host installer'}
+          <p
+            title={cli.version ?? undefined}
+            className="font-mono-code mt-0.5 truncate text-xs text-[#6b7280]"
+          >
+            {isDetected ? (cli.version ?? 'Installed') : 'Not installed'}
           </p>
         </div>
 
@@ -66,56 +88,34 @@ const CliToolCard = memo(function CliToolCard({
               <span>Installing</span>
             </Badge>
           ) : isDetected ? (
-            <Badge variant="success">
-              <span>Installed</span>
-            </Badge>
+            <Badge variant="success">Installed</Badge>
           ) : (
-            <Badge variant="neutral">Missing</Badge>
+            <Badge variant="neutral">Not installed</Badge>
           )}
         </div>
       </div>
 
-      <dl className="mt-4 grid grid-cols-2 gap-3 border-y border-[#eff1f5] py-3 text-xs">
-        <div>
-          <dt className="text-[#6b7280]">Version</dt>
-          <dd
-            title={cli.version ?? undefined}
-            className="font-mono-code mt-0.5 truncate font-medium text-[#111827]"
-          >
-            {isDetected ? (cli.version ?? 'Detected') : '—'}
-          </dd>
-        </div>
-        <div>
-          <dt className="text-[#6b7280]">Account pool</dt>
-          <dd className="tabular-nums-strict mt-0.5 font-medium text-[#111827]">
-            {cli.accounts.total > 0
-              ? `${cli.accounts.healthy} / ${cli.accounts.total} healthy`
-              : 'System default'}
-          </dd>
-        </div>
-      </dl>
-
-      <div className="mt-3">
-        <div className="text-xs text-[#6b7280]">Model string</div>
-        <div className="mt-1 flex items-center justify-between gap-2 rounded-lg border border-[#e2e6ee] bg-[#f7f8fa] px-2.5 py-1.5">
-          <code className="truncate text-xs font-medium text-[#111827]">{suggestedModel}</code>
+      <div className="mt-4 flex items-center justify-between gap-2 border-y border-[#eff1f5] py-2.5 text-xs">
+        <span className="tabular-nums-strict font-medium text-[#4b5563]">
+          {formatAccountSummary(cli.accounts)}
+        </span>
+        <div className="flex items-center gap-1 rounded-md border border-[#e2e6ee] bg-[#f7f8fa] px-2 py-0.5">
+          <code className="max-w-[140px] truncate text-[11px] font-medium text-[#111827]">
+            {suggestedModel}
+          </code>
           <CopyButton
             value={suggestedModel}
             label="Copy"
-            ariaLabel={`Copy suggested model ${suggestedModel}`}
-            className="px-2 py-0.5"
+            ariaLabel={`Copy model ${suggestedModel}`}
+            className="border-0 bg-transparent px-1 py-0 text-[11px] text-[#4b5563] hover:bg-[#eff1f5]"
           />
         </div>
       </div>
 
       {cli.multiAccountSupport === 'single-or-isolated' ? (
-        <p className="mt-3 flex items-start gap-1.5 rounded-lg border border-[#e2e6ee] bg-[#f7f8fa] px-2.5 py-2 text-[11px] leading-snug text-[#4b5563]">
+        <p className="mt-3 flex items-start gap-1.5 text-xs leading-snug text-[#6b7280]">
           <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#6b7280]" />
-          <span>
-            Windows note: if <code className="text-[#111827]">agy</code> stores tokens in global
-            Windows Credential Manager, keep 1 active account (
-            <code className="text-[#111827]">single-or-isolated</code>).
-          </span>
+          <span>On Windows, keep one active account at a time.</span>
         </p>
       ) : null}
 
@@ -129,13 +129,50 @@ const CliToolCard = memo(function CliToolCard({
             <Terminal className="h-3.5 w-3.5" />
             <span>View install logs</span>
           </button>
+        ) : isDetected ? (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onSignIn(cli)}
+              disabled={signingIn || Boolean(cli.disabled)}
+              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-2 text-xs font-medium text-white hover:bg-[#1e40af] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {signingIn ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>Starting...</span>
+                </>
+              ) : hasSignedInAccount ? (
+                <>
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add account</span>
+                </>
+              ) : (
+                <>
+                  <LogIn className="h-3.5 w-3.5" />
+                  <span>Sign in</span>
+                </>
+              )}
+            </button>
+
+            {!isManual ? (
+              <button
+                type="button"
+                onClick={() => onInstall(cli)}
+                disabled={startingInstall}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#cbd2df] bg-white px-3 py-2 text-xs font-medium text-[#111827] hover:bg-[#eff1f5] disabled:opacity-50"
+              >
+                {startingInstall ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+                <span>Update</span>
+              </button>
+            ) : null}
+          </div>
         ) : isManual ? (
-          isDetected ? (
-            <div className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#a7f3d0] bg-[#ecfdf5] px-3 py-2 text-xs font-medium text-[#047857]">
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>Ready on host</span>
-            </div>
-          ) : cli.manualInstallUrl ? (
+          cli.manualInstallUrl ? (
             <a
               href={cli.manualInstallUrl}
               target="_blank"
@@ -147,7 +184,7 @@ const CliToolCard = memo(function CliToolCard({
             </a>
           ) : (
             <div className="rounded-lg border border-[#e2e6ee] bg-[#f7f8fa] px-3 py-2 text-center text-xs text-[#6b7280]">
-              Manual installation required
+              Manual install required
             </div>
           )
         ) : (
@@ -155,21 +192,12 @@ const CliToolCard = memo(function CliToolCard({
             type="button"
             onClick={() => onInstall(cli)}
             disabled={startingInstall}
-            className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium disabled:opacity-50 ${
-              isDetected
-                ? 'border border-[#cbd2df] bg-white text-[#111827] hover:bg-[#eff1f5]'
-                : 'bg-[#1d4ed8] text-white hover:bg-[#1e40af]'
-            }`}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-2 text-xs font-medium text-white hover:bg-[#1e40af] disabled:opacity-50"
           >
             {startingInstall ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 <span>Starting...</span>
-              </>
-            ) : isDetected ? (
-              <>
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Update</span>
               </>
             ) : (
               <>
@@ -185,33 +213,25 @@ const CliToolCard = memo(function CliToolCard({
 });
 
 export interface CliFleetSectionProps {
-  toolsDir: string;
   clis: CliToolInfo[];
   startingDriver: CliDriverId | null;
+  signingInDriver: CliDriverId | null;
+  onSignIn: (cli: CliToolInfo) => void;
   onInstall: (cli: CliToolInfo) => void;
   onViewJob: (cli: CliToolInfo) => void;
 }
 
 export function CliFleetSection({
-  toolsDir,
   clis,
   startingDriver,
+  signingInDriver,
+  onSignIn,
   onInstall,
   onViewJob,
 }: CliFleetSectionProps) {
   return (
-    <section aria-label="Installed CLIs" className="space-y-3">
-      <div className="flex flex-col gap-1 sm:flex-row sm:items-baseline sm:justify-between">
-        <h2 className="text-sm font-semibold text-[#111827]">CLI runtimes</h2>
-        {toolsDir ? (
-          <p className="truncate text-xs text-[#6b7280]">
-            Managed prefix:{' '}
-            <code title={toolsDir} className="rounded bg-[#eff1f5] px-1.5 py-0.5 text-[#4b5563]">
-              {toolsDir}
-            </code>
-          </p>
-        ) : null}
-      </div>
+    <section aria-label="Coding CLIs" className="space-y-3">
+      <h2 className="text-sm font-semibold text-[#111827]">Coding CLIs</h2>
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         {clis.map((cli) => (
@@ -219,6 +239,8 @@ export function CliFleetSection({
             key={cli.driver}
             cli={cli}
             startingInstall={startingDriver === cli.driver}
+            signingIn={signingInDriver === cli.driver}
+            onSignIn={onSignIn}
             onInstall={onInstall}
             onViewJob={onViewJob}
           />

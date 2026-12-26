@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import os, { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { loadBridgeConfig } from '../../src/config/loader.js';
@@ -139,5 +139,30 @@ describe('auth & config loader', () => {
     expect(cfg.drivers.agy.timeoutMs).toBe(42000);
     expect(cfg.drivers.gemini.timeoutMs).toBe(42000);
     expect(cfg.drivers.claude.timeoutMs).toBe(99000);
+  });
+
+  it('expands leading ~ in toolsDir and profilesDir for env vars and YAML', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-tilde-'));
+    tempDirs.push(dir);
+    const yamlPath = path.join(dir, 'tilde.yaml');
+    writeFileSync(
+      yamlPath,
+      ['server:', '  toolsDir: "~/.ai-gateway/cli-tools"', '  profilesDir: "~"'].join('\n'),
+      'utf8',
+    );
+
+    const yamlCfg = loadBridgeConfig({ cwd: dir, env: { CLI_BRIDGE_CONFIG_PATH: yamlPath } });
+    expect(yamlCfg.server.toolsDir).toBe(path.join(os.homedir(), '.ai-gateway', 'cli-tools'));
+    expect(yamlCfg.server.profilesDir).toBe(os.homedir());
+
+    const envCfg = loadBridgeConfig({
+      cwd: dir,
+      env: {
+        CLI_BRIDGE_TOOLS_DIR: '~/custom-tools',
+        CLI_BRIDGE_PROFILES_DIR: '~\\custom-profiles',
+      },
+    });
+    expect(envCfg.server.toolsDir).toBe(path.join(os.homedir(), 'custom-tools'));
+    expect(envCfg.server.profilesDir).toBe(path.join(os.homedir(), 'custom-profiles'));
   });
 });

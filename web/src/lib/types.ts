@@ -274,3 +274,141 @@ export type PlaygroundSseEvent =
   | { event: 'meta'; data: PlaygroundMeta }
   | { event: 'error'; data: { code: string; message: string } }
   | { event: 'done'; data: { finishReason: string } };
+
+// Host CLI Bridge (v1.3)
+export type CliDriverId = 'agy' | 'claude' | 'gemini' | 'codex' | 'opencode';
+export type CliDetectionStatus = 'detected' | 'missing';
+export type CliInstallMethod = 'npm' | 'manual';
+export type CliMultiAccountSupport = 'isolated' | 'single-or-isolated';
+export type CliAccountStatus = 'pending' | 'authenticated' | 'expired' | 'error';
+export type CliAccountHealth = 'healthy' | 'cooldown';
+export type CliInstallJobStatus = 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface CliDriverAccountCounts {
+  total: number;
+  authenticated: number;
+  healthy: number;
+}
+
+export interface CliToolInfo {
+  driver: CliDriverId;
+  displayName: string;
+  status: CliDetectionStatus;
+  binaryPath: string | null;
+  version: string | null;
+  activeProcesses: number;
+  disabled?: boolean;
+  installMethod: CliInstallMethod;
+  packageName: string | null;
+  manualInstallUrl: string | null;
+  multiAccountSupport: CliMultiAccountSupport;
+  activeJobId: string | null;
+  accounts: CliDriverAccountCounts;
+}
+
+export interface CliListResponse {
+  toolsDir: string;
+  clis: CliToolInfo[];
+}
+
+export interface CliInstallStartResponse {
+  jobId: string;
+  driver: CliDriverId;
+  packageName: string;
+}
+
+export interface CliInstallCancelResponse {
+  jobId: string;
+  cancelled: boolean;
+  status: CliInstallJobStatus;
+}
+
+export interface CliLogEntry {
+  stream: 'stdout' | 'stderr';
+  line: string;
+  ts: number;
+}
+
+export type CliInstallSseEvent =
+  | { event: 'log'; data: CliLogEntry }
+  | {
+      event: 'status';
+      data: { jobId: string; driver: CliDriverId; status: CliInstallJobStatus; ts: number };
+    }
+  | {
+      event: 'done';
+      data: {
+        jobId: string;
+        driver: CliDriverId;
+        ok: boolean;
+        exitCode: number | null;
+        status: CliInstallJobStatus;
+        error?: string;
+        cli: Partial<CliToolInfo> & { driver: CliDriverId; status: CliDetectionStatus };
+      };
+    };
+
+export interface CliAccountItem {
+  id: string;
+  driver: CliDriverId;
+  label: string;
+  profileDir: string;
+  status: CliAccountStatus;
+  isActive: boolean;
+  cooldownUntil: number | null;
+  consecutiveErrors: number;
+  lastErrorCode: string | null;
+  lastUsedAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  health: CliAccountHealth;
+  cooldownRemainingSec: number;
+  activeLoginSessionId: string | null;
+}
+
+export interface CreateCliAccountPayload {
+  driver: CliDriverId;
+  label: string;
+}
+
+export interface PatchCliAccountPayload {
+  label?: string;
+  isActive?: boolean;
+}
+
+export interface CliAccountStatusCheckResult {
+  account: CliAccountItem;
+  authenticated: boolean;
+  output: string;
+}
+
+export interface CliLoginStartResponse {
+  sessionId: string;
+  accountId: string;
+  driver: CliDriverId;
+  expiresAt: number;
+}
+
+export interface CliLoginCancelResponse {
+  sessionId: string;
+  cancelled: boolean;
+  status: CliInstallJobStatus;
+}
+
+export type CliLoginSseEvent =
+  | { event: 'log'; data: CliLogEntry }
+  | { event: 'auth_url'; data: { url: string; ts: number } }
+  | { event: 'device_code'; data: { code: string; ts: number } }
+  | { event: 'awaiting_input'; data: { prompt: string; ts: number } }
+  | { event: 'input_sent'; data: { ok: true; ts: number } }
+  | { event: 'error'; data: { message: string; code: string; ts: number } }
+  | {
+      event: 'done';
+      data: {
+        ok: boolean;
+        exitCode: number | null;
+        status: CliAccountStatus;
+        cancelled?: boolean;
+        account: CliAccountItem;
+      };
+    };

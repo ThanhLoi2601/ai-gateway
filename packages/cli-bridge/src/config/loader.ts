@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { assertBindAddressSafety } from '../core/auth.js';
@@ -33,6 +34,16 @@ function parseOptionalBoolean(raw: string | undefined, varName: string): boolean
     return false;
   }
   throw new Error(`Invalid boolean value for ${varName}: "${raw}"`);
+}
+
+function expandHomeDir(rawPath: string): string {
+  if (rawPath === '~') {
+    return os.homedir();
+  }
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return path.join(os.homedir(), rawPath.slice(2));
+  }
+  return rawPath;
 }
 
 function readYamlConfig(configPath: string): Record<string, unknown> {
@@ -130,7 +141,7 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
     (typeof server.toolsDir === 'string' ? server.toolsDir.trim() : '') ||
     (typeof rawConfig.toolsDir === 'string' ? rawConfig.toolsDir.trim() : '');
   if (rawToolsDir) {
-    server.toolsDir = path.resolve(cwd, rawToolsDir);
+    server.toolsDir = path.resolve(cwd, expandHomeDir(rawToolsDir));
   }
 
   const rawProfilesDir =
@@ -138,7 +149,7 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
     (typeof server.profilesDir === 'string' ? server.profilesDir.trim() : '') ||
     (typeof rawConfig.profilesDir === 'string' ? rawConfig.profilesDir.trim() : '');
   if (rawProfilesDir) {
-    server.profilesDir = path.resolve(cwd, rawProfilesDir);
+    server.profilesDir = path.resolve(cwd, expandHomeDir(rawProfilesDir));
   } else {
     server.profilesDir = path.resolve(cwd, 'data', 'cli-profiles');
   }

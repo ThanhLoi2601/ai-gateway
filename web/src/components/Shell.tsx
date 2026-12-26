@@ -6,11 +6,12 @@ import {
   MessageSquareCode,
   ScrollText,
   Server,
+  Terminal,
   X,
 } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 
-export type NavRoute = 'overview' | 'keys' | 'providers' | 'logs' | 'playground';
+export type NavRoute = 'overview' | 'keys' | 'providers' | 'cli-accounts' | 'logs' | 'playground';
 
 interface NavItem {
   id: NavRoute;
@@ -23,6 +24,7 @@ const NAV_ITEMS: readonly NavItem[] = [
   { id: 'overview', label: 'Overview', path: '/ui/', icon: Activity },
   { id: 'keys', label: 'Virtual keys', path: '/ui/keys', icon: KeyRound },
   { id: 'providers', label: 'Providers', path: '/ui/providers', icon: Server },
+  { id: 'cli-accounts', label: 'CLI Accounts', path: '/ui/cli-accounts', icon: Terminal },
   { id: 'logs', label: 'Request logs', path: '/ui/logs', icon: ScrollText },
   { id: 'playground', label: 'Playground', path: '/ui/playground', icon: MessageSquareCode },
 ];
@@ -54,7 +56,7 @@ function SidebarContent({ currentRoute, onNavigate, onLogout, authMode }: Sideba
             AI Gateway
           </div>
           <div className="truncate text-[11px] leading-tight text-[#6b7280]">
-            Control plane v1.1
+            Control plane v1.3
           </div>
         </div>
       </div>

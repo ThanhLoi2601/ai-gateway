@@ -1,7 +1,16 @@
 import type {
   AliasItem,
   AuthMeResponse,
+  CliAccountItem,
+  CliAccountStatusCheckResult,
+  CliDriverId,
+  CliInstallCancelResponse,
+  CliInstallStartResponse,
+  CliListResponse,
+  CliLoginCancelResponse,
+  CliLoginStartResponse,
   CreateAliasPayload,
+  CreateCliAccountPayload,
   CreateCredentialPayload,
   CreateProviderPayload,
   CreateVirtualKeyPayload,
@@ -10,6 +19,7 @@ import type {
   CredentialTestResult,
   LoginResponse,
   PatchAliasPayload,
+  PatchCliAccountPayload,
   PatchCredentialPayload,
   PatchProviderPayload,
   ProviderItem,
@@ -27,6 +37,12 @@ export class ApiError extends Error {
   readonly code: string;
   readonly retryAfterSec?: number;
   readonly dependentAliases?: string[];
+  readonly targetUrl?: string;
+  readonly hint?: string;
+  readonly jobId?: string;
+  readonly activeJobId?: string;
+  readonly sessionId?: string;
+  readonly manualInstallUrl?: string | null;
 
   constructor(params: {
     message: string;
@@ -34,6 +50,12 @@ export class ApiError extends Error {
     code?: string;
     retryAfterSec?: number;
     dependentAliases?: string[];
+    targetUrl?: string;
+    hint?: string;
+    jobId?: string;
+    activeJobId?: string;
+    sessionId?: string;
+    manualInstallUrl?: string | null;
   }) {
     super(params.message);
     this.name = 'ApiError';
@@ -41,6 +63,12 @@ export class ApiError extends Error {
     this.code = params.code ?? 'api_error';
     this.retryAfterSec = params.retryAfterSec;
     this.dependentAliases = params.dependentAliases;
+    this.targetUrl = params.targetUrl;
+    this.hint = params.hint;
+    this.jobId = params.jobId;
+    this.activeJobId = params.activeJobId;
+    this.sessionId = params.sessionId;
+    this.manualInstallUrl = params.manualInstallUrl;
   }
 }
 
@@ -76,6 +104,12 @@ export async function parseApiError(response: Response): Promise<ApiError> {
   let message = `Request failed (${response.status})`;
   let code = 'api_error';
   let dependentAliases: string[] | undefined;
+  let targetUrl: string | undefined;
+  let hint: string | undefined;
+  let jobId: string | undefined;
+  let activeJobId: string | undefined;
+  let sessionId: string | undefined;
+  let manualInstallUrl: string | null | undefined;
 
   try {
     const raw: unknown = await response.json();
@@ -95,6 +129,24 @@ export async function parseApiError(response: Response): Promise<ApiError> {
         if (typeof errRec.code === 'string' && errRec.code.trim().length > 0) {
           code = errRec.code;
         }
+        if (typeof errRec.targetUrl === 'string') {
+          targetUrl = errRec.targetUrl;
+        }
+        if (typeof errRec.hint === 'string') {
+          hint = errRec.hint;
+        }
+        if (typeof errRec.jobId === 'string') {
+          jobId = errRec.jobId;
+        }
+        if (typeof errRec.activeJobId === 'string') {
+          activeJobId = errRec.activeJobId;
+        }
+        if (typeof errRec.sessionId === 'string') {
+          sessionId = errRec.sessionId;
+        }
+        if (typeof errRec.manualInstallUrl === 'string' || errRec.manualInstallUrl === null) {
+          manualInstallUrl = errRec.manualInstallUrl;
+        }
       } else if (typeof record.message === 'string' && record.message.trim().length > 0) {
         message = record.message;
       }
@@ -109,6 +161,12 @@ export async function parseApiError(response: Response): Promise<ApiError> {
     code,
     retryAfterSec,
     dependentAliases,
+    targetUrl,
+    hint,
+    jobId,
+    activeJobId,
+    sessionId,
+    manualInstallUrl,
   });
 }
 
@@ -345,5 +403,107 @@ export function deleteAlias(
   return apiRequest<{ alias: string; deleted: boolean; restoredFromYaml: boolean }>(
     `/admin/aliases/${encodeURIComponent(alias)}`,
     { method: 'DELETE' },
+  );
+}
+
+// Host CLI Bridge (always proxied through ai-gateway /admin/cli-bridge/*)
+export function listCliTools(signal?: AbortSignal): Promise<CliListResponse> {
+  return apiRequest<CliListResponse>('/admin/cli-bridge/clis', { signal });
+}
+
+export function refreshCliTools(signal?: AbortSignal): Promise<CliListResponse> {
+  return apiRequest<CliListResponse>('/admin/cli-bridge/clis/refresh', {
+    method: 'POST',
+    signal,
+  });
+}
+
+export function startCliInstall(driver: CliDriverId): Promise<CliInstallStartResponse> {
+  return apiRequest<CliInstallStartResponse>(
+    `/admin/cli-bridge/clis/${encodeURIComponent(driver)}/install`,
+    { method: 'POST' },
+  );
+}
+
+export function cancelCliInstallJob(jobId: string): Promise<CliInstallCancelResponse> {
+  return apiRequest<CliInstallCancelResponse>(
+    `/admin/cli-bridge/clis/jobs/${encodeURIComponent(jobId)}/cancel`,
+    { method: 'POST' },
+  );
+}
+
+export async function listCliAccounts(
+  driver?: CliDriverId,
+  signal?: AbortSignal,
+): Promise<CliAccountItem[]> {
+  const res = await apiRequest<{ accounts: CliAccountItem[] }>(
+    `/admin/cli-bridge/accounts${buildQuery({ driver })}`,
+    { signal },
+  );
+  return res.accounts;
+}
+
+export function createCliAccount(payload: CreateCliAccountPayload): Promise<CliAccountItem> {
+  return apiRequest<CliAccountItem>('/admin/cli-bridge/accounts', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function patchCliAccount(
+  id: string,
+  payload: PatchCliAccountPayload,
+): Promise<CliAccountItem> {
+  return apiRequest<CliAccountItem>(`/admin/cli-bridge/accounts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function deleteCliAccount(id: string): Promise<{ id: string; deleted: boolean }> {
+  return apiRequest<{ id: string; deleted: boolean }>(
+    `/admin/cli-bridge/accounts/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function checkCliAccountStatus(
+  id: string,
+  signal?: AbortSignal,
+): Promise<CliAccountStatusCheckResult> {
+  return apiRequest<CliAccountStatusCheckResult>(
+    `/admin/cli-bridge/accounts/${encodeURIComponent(id)}/status`,
+    { method: 'POST', signal },
+  );
+}
+
+export function startCliLogin(accountId: string): Promise<CliLoginStartResponse> {
+  return apiRequest<CliLoginStartResponse>(
+    `/admin/cli-bridge/accounts/${encodeURIComponent(accountId)}/login/start`,
+    { method: 'POST' },
+  );
+}
+
+export function sendCliLoginInput(
+  accountId: string,
+  sessionId: string,
+  input: string,
+): Promise<{ ok: true }> {
+  return apiRequest<{ ok: true }>(
+    `/admin/cli-bridge/accounts/${encodeURIComponent(accountId)}/login/${encodeURIComponent(sessionId)}/input`,
+    {
+      method: 'POST',
+      body: { input },
+    },
+  );
+}
+
+export function cancelCliLogin(
+  accountId: string,
+  sessionId: string,
+): Promise<CliLoginCancelResponse> {
+  return apiRequest<CliLoginCancelResponse>(
+    `/admin/cli-bridge/accounts/${encodeURIComponent(accountId)}/login/${encodeURIComponent(sessionId)}/cancel`,
+    { method: 'POST' },
   );
 }

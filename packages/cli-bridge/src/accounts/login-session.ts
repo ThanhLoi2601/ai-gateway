@@ -352,86 +352,118 @@ export class LoginSessionManager {
       ...(driverConfig.extraLoginArgs ?? []),
     ];
 
-    const isolatedCwd = path.join(this.tempRootDir, `login-${randomUUID().slice(0, 8)}`);
-    await mkdir(isolatedCwd, { recursive: true, mode: 0o700 });
-
-    const envOverrides = {
-      ...(spec.loginEnv ?? {}),
-      ...buildProfileEnv(account.driver, account.profileDir),
-    };
-    const env = buildSubprocessEnv(this.baseEnv, envOverrides);
-
-    let prepared: ReturnType<typeof prepareSpawnCommand>;
-    try {
-      prepared = prepareSpawnCommand(binaryPath, loginArgs, { env: this.baseEnv });
-    } catch (error) {
-      await removeDirWithRetry(isolatedCwd);
-      throw new LoginSessionError({
-        status: 500,
-        code: 'login_spawn_failed',
-        message: error instanceof Error ? error.message : 'Failed to prepare login command.',
-      });
-    }
-
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(prepared.command, prepared.args, {
-        cwd: isolatedCwd,
-        env,
-        shell: false,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        detached: process.platform !== 'win32',
-        windowsHide: true,
-        windowsVerbatimArguments: prepared.windowsVerbatimArguments,
-      });
-    } catch (error) {
-      await removeDirWithRetry(isolatedCwd);
-      throw new LoginSessionError({
-        status: 500,
-        code: 'login_spawn_failed',
-        message: redactSecrets(
-          error instanceof Error ? error.message : 'Failed to spawn login command.',
-          this.getBaseSecrets(),
-        ),
-      });
-    }
-
-    child.stdin?.on('error', () => {
-      // Ignore EPIPE if child closes stdin early.
-    });
-
-    const createdAt = this.now();
-    const expiresAt = createdAt + this.timeoutMs;
     const sessionId = `login_${randomBytes(6).toString('hex')}`;
-
-    const session: InternalLoginSession = {
-      id: sessionId,
-      accountId: account.id,
-      driver: account.driver,
-      status: 'running',
-      createdAt,
-      expiresAt,
-      finishedAt: null,
-      exitCode: null,
-      logs: [],
-      logBytes: 0,
-      authUrl: null,
-      deviceCode: null,
-      awaitingInputPrompt: null,
-      errorEvent: null,
-      finalAccount: null,
-      submittedSecrets: [],
-      listeners: new Set(),
-      child,
-      cwd: isolatedCwd,
-      cancelReason: null,
-      timeoutTimer: undefined,
-      retentionTimer: undefined,
-      cancelEscalation: () => {},
-    };
-
-    this.sessions.set(sessionId, session);
+    const isolatedCwd = path.join(this.tempRootDir, `login-${randomUUID().slice(0, 8)}`);
+    // Synchronously reserve the slot before awaiting mkdir to avoid TOCTOU races.
     this.activeSessionByAccount.set(account.id, sessionId);
+
+    let cwdCreated = false;
+    let child: ReturnType<typeof spawn>;
+    let createdAt: number;
+    let expiresAt: number;
+
+    try {
+      await mkdir(isolatedCwd, { recursive: true, mode: 0o700 });
+      cwdCreated = true;
+
+      if (this.activeSessionByAccount.get(account.id) !== sessionId) {
+        throw new LoginSessionError({
+          status: 409,
+          code: 'login_cancelled',
+          message: 'Login session was cancelled before start.',
+        });
+      }
+
+      const envOverrides = {
+        ...(spec.loginEnv ?? {}),
+        ...buildProfileEnv(account.driver, account.profileDir),
+      };
+      const env = buildSubprocessEnv(this.baseEnv, envOverrides);
+
+      let prepared: ReturnType<typeof prepareSpawnCommand>;
+      try {
+        prepared = prepareSpawnCommand(binaryPath, loginArgs, { env: this.baseEnv });
+      } catch (error) {
+        throw new LoginSessionError({
+          status: 500,
+          code: 'login_spawn_failed',
+          message: error instanceof Error ? error.message : 'Failed to prepare login command.',
+        });
+      }
+
+      try {
+        child = spawn(prepared.command, prepared.args, {
+          cwd: isolatedCwd,
+          env,
+          shell: false,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
+          windowsHide: true,
+          windowsVerbatimArguments: prepared.windowsVerbatimArguments,
+        });
+      } catch (error) {
+        throw new LoginSessionError({
+          status: 500,
+          code: 'login_spawn_failed',
+          message: redactSecrets(
+            error instanceof Error ? error.message : 'Failed to spawn login command.',
+            this.getBaseSecrets(),
+          ),
+        });
+      }
+
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE if child closes stdin early.
+      });
+
+      createdAt = this.now();
+      expiresAt = createdAt + this.timeoutMs;
+
+      const session: InternalLoginSession = {
+        id: sessionId,
+        accountId: account.id,
+        driver: account.driver,
+        status: 'running',
+        createdAt,
+        expiresAt,
+        finishedAt: null,
+        exitCode: null,
+        logs: [],
+        logBytes: 0,
+        authUrl: null,
+        deviceCode: null,
+        awaitingInputPrompt: null,
+        errorEvent: null,
+        finalAccount: null,
+        submittedSecrets: [],
+        listeners: new Set(),
+        child,
+        cwd: isolatedCwd,
+        cancelReason: null,
+        timeoutTimer: undefined,
+        retentionTimer: undefined,
+        cancelEscalation: () => {},
+      };
+
+      this.sessions.set(sessionId, session);
+    } catch (error) {
+      if (this.activeSessionByAccount.get(account.id) === sessionId) {
+        this.activeSessionByAccount.delete(account.id);
+      }
+      if (cwdCreated) {
+        await removeDirWithRetry(isolatedCwd);
+      }
+      throw error;
+    }
+
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new LoginSessionError({
+        status: 500,
+        code: 'login_spawn_failed',
+        message: 'Failed to register login session.',
+      });
+    }
 
     this.logger?.info('cli_login_started', {
       sessionId,
@@ -630,6 +662,7 @@ export class LoginSessionManager {
       session.status = finalStatus;
       session.exitCode = exitCode;
       session.finishedAt = this.now();
+      session.submittedSecrets.length = 0;
 
       if (this.activeSessionByAccount.get(session.accountId) === sessionId) {
         this.activeSessionByAccount.delete(session.accountId);

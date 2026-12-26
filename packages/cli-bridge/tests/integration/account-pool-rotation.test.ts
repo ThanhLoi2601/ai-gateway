@@ -288,4 +288,53 @@ describe('cli-bridge account pool, round-robin & first-byte rotation', () => {
     expect(sse).toContain('data: [DONE]');
     expect(sse).not.toContain('should-not-run');
   });
+
+  it('combines streamError and stderr so 429/401 signals in stderr still trigger rotation', async () => {
+    const nonStreamBoot = await boot();
+    const nsAcc1 = nonStreamBoot.handle.accountStore.create({ driver: 'claude', label: 'acc1' });
+    const nsAcc2 = nonStreamBoot.handle.accountStore.create({ driver: 'claude', label: 'acc2' });
+    nonStreamBoot.handle.accountStore.updateRuntimeState(nsAcc1.id, { status: 'authenticated' });
+    nonStreamBoot.handle.accountStore.updateRuntimeState(nsAcc2.id, { status: 'authenticated' });
+    setProfileBehavior(nsAcc1.profileDir, { action: 'stream-err-with-stderr-429' });
+    setProfileBehavior(nsAcc2.profileDir, { action: 'ok', text: 'rotated-after-combined-429' });
+
+    const nonStreamRes = await fetch(`${nonStreamBoot.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model: 'claude/sonnet', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(nonStreamRes.status).toBe(200);
+    expect(nonStreamRes.headers.get('X-Cli-Bridge-Account')).toBe('acc2');
+    expect(nonStreamRes.headers.get('X-Cli-Bridge-Rotations')).toBe('1');
+    const nonStreamBody = (await nonStreamRes.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    expect(nonStreamBody.choices[0]?.message.content).toBe('rotated-after-combined-429');
+    expect(nonStreamBoot.handle.accountStore.getById(nsAcc1.id)?.lastErrorCode).toBe('429');
+
+    const streamBoot = await boot();
+    const sAcc1 = streamBoot.handle.accountStore.create({ driver: 'claude', label: 'acc1' });
+    const sAcc2 = streamBoot.handle.accountStore.create({ driver: 'claude', label: 'acc2' });
+    streamBoot.handle.accountStore.updateRuntimeState(sAcc1.id, { status: 'authenticated' });
+    streamBoot.handle.accountStore.updateRuntimeState(sAcc2.id, { status: 'authenticated' });
+    setProfileBehavior(sAcc1.profileDir, { action: 'stream-err-with-stderr-401' });
+    setProfileBehavior(sAcc2.profileDir, { action: 'ok', text: 'rotated-after-combined-401' });
+
+    const streamRes = await fetch(`${streamBoot.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: 'claude/sonnet',
+        messages: [{ role: 'user', content: 'hi' }],
+        stream: true,
+      }),
+    });
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get('X-Cli-Bridge-Account')).toBe('acc2');
+    expect(streamRes.headers.get('X-Cli-Bridge-Rotations')).toBe('1');
+    const sse = await streamRes.text();
+    expect(sse).toContain('rotated-after-combined-401');
+    expect(streamBoot.handle.accountStore.getById(sAcc1.id)?.status).toBe('expired');
+    expect(streamBoot.handle.accountStore.getById(sAcc1.id)?.lastErrorCode).toBe('401');
+  });
 });

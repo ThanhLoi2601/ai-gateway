@@ -12,6 +12,9 @@ const VirtualKeysPage = lazy(() =>
 const ProvidersPage = lazy(() =>
   import('./pages/ProvidersPage').then((mod) => ({ default: mod.ProvidersPage })),
 );
+const CliAccountsPage = lazy(() =>
+  import('./pages/CliAccountsPage').then((mod) => ({ default: mod.CliAccountsPage })),
+);
 const LogsPage = lazy(() => import('./pages/LogsPage').then((mod) => ({ default: mod.LogsPage })));
 const PlaygroundPage = lazy(() =>
   import('./pages/PlaygroundPage').then((mod) => ({ default: mod.PlaygroundPage })),
@@ -21,6 +24,7 @@ const ROUTE_PATHS: Record<NavRoute, string> = {
   overview: '/ui/',
   keys: '/ui/keys',
   providers: '/ui/providers',
+  'cli-accounts': '/ui/cli-accounts',
   logs: '/ui/logs',
   playground: '/ui/playground',
 };
@@ -32,6 +36,9 @@ function parseRoute(pathname: string): NavRoute {
   }
   if (cleaned === '/ui/providers') {
     return 'providers';
+  }
+  if (cleaned === '/ui/cli-accounts') {
+    return 'cli-accounts';
   }
   if (cleaned === '/ui/logs') {
     return 'logs';
@@ -130,6 +137,8 @@ export function App() {
     pageNode = <VirtualKeysPage />;
   } else if (route === 'providers') {
     pageNode = <ProvidersPage />;
+  } else if (route === 'cli-accounts') {
+    pageNode = <CliAccountsPage />;
   } else if (route === 'logs') {
     pageNode = <LogsPage />;
   } else if (route === 'playground') {

@@ -341,4 +341,20 @@ describe('cli-bridge installer & job streaming', () => {
     expect(doneData.ok).toBe(false);
     expect(doneData.status).toBe('cancelled');
   });
+
+  it('wraps resolveNpmInstallCommand errors in structured HTTP 500 JSON', async () => {
+    const missingNpmCli = path.join(tmpdir(), `missing-npm-cli-${Date.now()}.js`);
+    const { baseUrl } = await boot({
+      CLI_BRIDGE_NPM_CLI_JS: missingNpmCli,
+    });
+
+    const res = await fetch(`${baseUrl}/admin/clis/claude/install`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe('install_prepare_failed');
+    expect(body.error.message).toMatch(/CLI_BRIDGE_NPM_CLI_JS/);
+  });
 });

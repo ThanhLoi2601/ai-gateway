@@ -206,6 +206,22 @@ async function main() {
       );
       process.exit(behavior.exitCode ?? 1);
     }
+    if (behavior.action === 'stream-err-with-stderr-429') {
+      process.stdout.write(
+        `${JSON.stringify({ type: 'error', message: 'Generic CLI failure' })}\n`,
+      );
+      process.stderr.write(behavior.stderr || 'Error: 429 quota exceeded for account\n');
+      process.exit(behavior.exitCode ?? 1);
+    }
+    if (behavior.action === 'stream-err-with-stderr-401') {
+      process.stdout.write(
+        `${JSON.stringify({ type: 'error', message: 'Generic CLI failure' })}\n`,
+      );
+      process.stderr.write(
+        behavior.stderr || 'Error: 401 unauthorized - token expired, please login\n',
+      );
+      process.exit(behavior.exitCode ?? 1);
+    }
     if (behavior.action === 'post-first-byte-429') {
       process.stdout.write(
         `${JSON.stringify({ type: 'text_delta', text: behavior.text || 'partial-' })}\n`,

@@ -175,6 +175,15 @@ function checkMultimodalRejection(rawBody: Record<string, unknown>): Response | 
   return null;
 }
 
+function combineErrorText(streamError: string | undefined, stderr: string): string {
+  const a = streamError?.trim() ?? '';
+  const b = stderr.trim();
+  if (a && b && a !== b) {
+    return `${a}\n${b}`;
+  }
+  return a || b;
+}
+
 function classifyProcessFailure(
   stderr: string,
   exitCode: number | null,
@@ -568,7 +577,7 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
           }
 
           if (result.abortReason === 'timeout' || result.exitCode !== 0 || streamError) {
-            const rawErrText = streamError ?? result.stderr;
+            const rawErrText = combineErrorText(streamError, result.stderr);
             const kind: CliFailureKind = classifyCliError(
               rawErrText,
               result.exitCode,
@@ -723,7 +732,7 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
           }
 
           if (result.abortReason === 'timeout' || result.exitCode !== 0 || preFirstByteError) {
-            const rawErrText = preFirstByteError ?? result.stderr;
+            const rawErrText = combineErrorText(preFirstByteError, result.stderr);
             const kind: CliFailureKind = classifyCliError(
               rawErrText,
               result.exitCode,
@@ -870,7 +879,7 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
 
               if (result.abortReason === 'timeout' || result.exitCode !== 0 || streamError) {
                 const failure = classifyProcessFailure(
-                  streamError ?? result.stderr,
+                  combineErrorText(streamError, result.stderr),
                   result.exitCode,
                   result.abortReason,
                   target.driverId,

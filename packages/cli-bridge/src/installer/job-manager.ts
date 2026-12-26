@@ -194,13 +194,30 @@ export class InstallJobManager {
       });
     }
 
-    mkdirSync(this.toolsDir, { recursive: true });
+    const env = buildSubprocessEnv(this.baseEnv);
+    const secrets = [...this.extraSecrets];
+    if (this.baseEnv.CLI_BRIDGE_API_KEY) {
+      secrets.push(this.baseEnv.CLI_BRIDGE_API_KEY);
+    }
 
-    const prepared = resolveNpmInstallCommand({
-      packageName: entry.packageName,
-      toolsDir: this.toolsDir,
-      env: this.baseEnv,
-    });
+    let prepared: ReturnType<typeof resolveNpmInstallCommand>;
+    try {
+      mkdirSync(this.toolsDir, { recursive: true });
+      prepared = resolveNpmInstallCommand({
+        packageName: entry.packageName,
+        toolsDir: this.toolsDir,
+        env: this.baseEnv,
+      });
+    } catch (error) {
+      throw new InstallJobError({
+        status: 500,
+        code: 'install_prepare_failed',
+        message: redactSecrets(
+          error instanceof Error ? error.message : 'Failed to prepare npm installer command.',
+          secrets,
+        ),
+      });
+    }
 
     const jobId = `job_${randomBytes(6).toString('hex')}`;
     const job: InternalInstallJob = {
@@ -221,12 +238,6 @@ export class InstallJobManager {
       retentionTimer: undefined,
       cancelEscalation: () => {},
     };
-
-    const env = buildSubprocessEnv(this.baseEnv);
-    const secrets = [...this.extraSecrets];
-    if (this.baseEnv.CLI_BRIDGE_API_KEY) {
-      secrets.push(this.baseEnv.CLI_BRIDGE_API_KEY);
-    }
 
     let child: ReturnType<typeof spawn>;
     try {
@@ -267,7 +278,6 @@ export class InstallJobManager {
       }
       job.cancelReason = reason;
       job.abortController.abort(new Error(`Install job ${reason}`));
-      job.cancelEscalation = killProcessTree(job.childPid);
     };
 
     job.timeoutTimer = setTimeout(() => {
@@ -549,10 +559,9 @@ export class InstallJobManager {
         clearTimeout(job.retentionTimer);
         job.retentionTimer = undefined;
       }
-      if (job.status === 'running') {
+      if (job.status === 'running' && !job.abortController.signal.aborted) {
         job.cancelReason = 'cancelled';
         job.abortController.abort(new Error('Server shutting down'));
-        job.cancelEscalation = killProcessTree(job.childPid);
       }
       job.listeners.clear();
     }

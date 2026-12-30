@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { Hono } from 'hono';
-import { z } from 'zod';
 import { LoginSessionManager } from './accounts/login-session.js';
 import {
   AccountPool,
@@ -14,6 +13,11 @@ import { buildProfileEnv, ensureProfileDirectories } from './accounts/profile-en
 import { AccountStore, type CliAccount } from './accounts/store.js';
 import type { BridgeConfig } from './config/schema.js';
 import { createBearerAuthMiddleware } from './core/auth.js';
+import {
+  chatCompletionRequestSchema,
+  extractTextContent,
+  findNonTextContentPart,
+} from './core/chat-request-schema.js';
 import { ConcurrencyLimitError, ConcurrencyLimiter } from './core/concurrency.js';
 import { NdjsonStreamParser, estimateHeuristicUsage } from './core/ndjson-parser.js';
 import { runCliProcess } from './core/process-runner.js';
@@ -28,27 +32,6 @@ import {
 import { DriverRegistry, DriverRegistryError } from './drivers/registry.js';
 import { InstallJobManager } from './installer/job-manager.js';
 import { createBridgeAdminRoutes } from './routes/admin.js';
-
-const textPartSchema = z.object({
-  type: z.literal('text'),
-  text: z.string(),
-});
-
-const chatMessageSchema = z.object({
-  role: z.enum(['system', 'developer', 'user', 'assistant']),
-  content: z.union([z.string(), z.array(textPartSchema)]),
-});
-
-const chatCompletionRequestSchema = z.object({
-  model: z.string().trim().min(1, 'model must be a non-empty string'),
-  messages: z.array(chatMessageSchema).min(1, 'messages must contain at least one message'),
-  stream: z.boolean().optional().default(false),
-  stream_options: z
-    .object({
-      include_usage: z.boolean().optional(),
-    })
-    .optional(),
-});
 
 interface NodeServerBindings {
   outgoing?: ServerResponse;
@@ -146,33 +129,24 @@ function checkToolsRejection(rawBody: Record<string, unknown>): Response | null 
 }
 
 function checkMultimodalRejection(rawBody: Record<string, unknown>): Response | null {
-  if (!Array.isArray(rawBody.messages)) {
+  const nonText = findNonTextContentPart(rawBody.messages);
+  if (!nonText) {
     return null;
   }
-  for (const msg of rawBody.messages) {
-    if (!isRecord(msg) || !Array.isArray(msg.content)) {
-      continue;
-    }
-    for (const part of msg.content) {
-      if (isRecord(part) && part.type !== 'text') {
-        return new Response(
-          JSON.stringify(
-            openAIError(
-              `CLI Bridge only supports text message parts and does not support content type "${String(part.type)}".`,
-              'invalid_request_error',
-              'multimodal_not_supported',
-              'messages',
-            ),
-          ),
-          {
-            status: 400,
-            headers: { 'Content-Type': 'application/json; charset=utf-8' },
-          },
-        );
-      }
-    }
-  }
-  return null;
+  return new Response(
+    JSON.stringify(
+      openAIError(
+        `CLI Bridge only supports text message parts and does not support content type "${nonText.partType}".`,
+        'invalid_request_error',
+        'multimodal_not_supported',
+        'messages',
+      ),
+    ),
+    {
+      status: 400,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    },
+  );
 }
 
 function combineErrorText(streamError: string | undefined, stderr: string): string {
@@ -430,11 +404,8 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       selection.mode === 'system-default' ? [null] : selection.accounts;
 
     const promptMessages: PromptMessage[] = parsedBody.data.messages.map((msg) => ({
-      role: msg.role,
-      content:
-        typeof msg.content === 'string'
-          ? msg.content
-          : msg.content.map((part) => part.text).join(''),
+      role: msg.role === 'tool' ? 'user' : msg.role,
+      content: extractTextContent(msg.content),
     }));
     const { prompt, promptChars } = formatPromptForStdin(promptMessages);
 

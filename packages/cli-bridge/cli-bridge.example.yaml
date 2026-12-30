@@ -48,3 +48,18 @@ drivers:
     outputMode: auto
     extraArgs: []
     timeoutMs: 180000
+
+toolCalling:
+  enabled: true                     # Override via CLI_BRIDGE_TOOL_CALLING_ENABLED
+  tagName: gw_tool_call             # Must match ^[a-z0-9_]{3,32}$
+  maxToolSchemaBytes: 49152         # 48 KB compaction budget (CLI_BRIDGE_MAX_TOOL_SCHEMA_BYTES)
+  hardMaxToolSchemaBytes: 98304     # 96 KB hard limit -> HTTP 400 tool_schema_too_large
+  maxToolDescriptionChars: 300      # Truncate long tool descriptions
+  maxSingleToolCallBytes: 262144    # 256 KB max buffer per single tool call block
+  maxRepairAttempts: 1              # 0 or 1 pre-first-byte repair attempt
+  perDriver:
+    agy: true
+    claude: true
+    gemini: true
+    codex: true
+    opencode: true

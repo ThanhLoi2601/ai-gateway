@@ -93,6 +93,78 @@ export const serverConfigSchema = z.object({
   profilesDir: z.string().trim().min(1).default(DEFAULT_SERVER_CONFIG.profilesDir),
 });
 
+export const TOOL_TAG_NAME_REGEX = /^[a-z0-9_]{3,32}$/;
+
+export const DEFAULT_TOOL_CALLING_CONFIG = {
+  enabled: true,
+  tagName: 'gw_tool_call',
+  maxToolSchemaBytes: 49152,
+  hardMaxToolSchemaBytes: 98304,
+  maxToolDescriptionChars: 300,
+  maxSingleToolCallBytes: 262144,
+  maxRepairAttempts: 1,
+  perDriver: {
+    agy: true,
+    claude: true,
+    gemini: true,
+    codex: true,
+    opencode: true,
+  },
+} as const;
+
+export const toolCallingPerDriverSchema = z.object({
+  agy: z.boolean().default(DEFAULT_TOOL_CALLING_CONFIG.perDriver.agy),
+  claude: z.boolean().default(DEFAULT_TOOL_CALLING_CONFIG.perDriver.claude),
+  gemini: z.boolean().default(DEFAULT_TOOL_CALLING_CONFIG.perDriver.gemini),
+  codex: z.boolean().default(DEFAULT_TOOL_CALLING_CONFIG.perDriver.codex),
+  opencode: z.boolean().default(DEFAULT_TOOL_CALLING_CONFIG.perDriver.opencode),
+});
+
+export const toolCallingConfigSchema = z
+  .object({
+    enabled: z.boolean().default(DEFAULT_TOOL_CALLING_CONFIG.enabled),
+    tagName: z
+      .string()
+      .trim()
+      .regex(TOOL_TAG_NAME_REGEX, 'tagName must match ^[a-z0-9_]{3,32}$')
+      .default(DEFAULT_TOOL_CALLING_CONFIG.tagName),
+    maxToolSchemaBytes: z
+      .number()
+      .int()
+      .min(256)
+      .max(1048576)
+      .default(DEFAULT_TOOL_CALLING_CONFIG.maxToolSchemaBytes),
+    hardMaxToolSchemaBytes: z
+      .number()
+      .int()
+      .min(256)
+      .max(2097152)
+      .default(DEFAULT_TOOL_CALLING_CONFIG.hardMaxToolSchemaBytes),
+    maxToolDescriptionChars: z
+      .number()
+      .int()
+      .min(32)
+      .max(4000)
+      .default(DEFAULT_TOOL_CALLING_CONFIG.maxToolDescriptionChars),
+    maxSingleToolCallBytes: z
+      .number()
+      .int()
+      .min(1024)
+      .max(4194304)
+      .default(DEFAULT_TOOL_CALLING_CONFIG.maxSingleToolCallBytes),
+    maxRepairAttempts: z
+      .number()
+      .int()
+      .min(0)
+      .max(1)
+      .default(DEFAULT_TOOL_CALLING_CONFIG.maxRepairAttempts),
+    perDriver: toolCallingPerDriverSchema.default({}),
+  })
+  .refine((cfg) => cfg.hardMaxToolSchemaBytes >= cfg.maxToolSchemaBytes, {
+    message: 'hardMaxToolSchemaBytes must be greater than or equal to maxToolSchemaBytes',
+    path: ['hardMaxToolSchemaBytes'],
+  });
+
 export const bridgeConfigSchema = z.object({
   server: serverConfigSchema.default({}),
   drivers: z
@@ -104,8 +176,10 @@ export const bridgeConfigSchema = z.object({
       opencode: createDriverConfigSchema('opencode').default({}),
     })
     .default({}),
+  toolCalling: toolCallingConfigSchema.default({}),
 });
 
 export type BridgeServerConfig = z.infer<typeof serverConfigSchema>;
+export type ToolCallingConfig = z.infer<typeof toolCallingConfigSchema>;
 export type BridgeConfig = z.infer<typeof bridgeConfigSchema>;
 export type BridgeDriverConfigMap = Record<CliDriverId, BridgeConfig['drivers'][CliDriverId]>;

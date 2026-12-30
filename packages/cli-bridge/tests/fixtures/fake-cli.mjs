@@ -511,6 +511,24 @@ async function main() {
     return;
   }
 
+  if (mode === 'tool-same-chunk-error') {
+    // Emit a valid text_delta AND an NDJSON error in a single stdout write, then exit 0.
+    const combined = `${JSON.stringify({ type: 'text_delta', text: 'partial-chunk-' })}\n${JSON.stringify({ type: 'error', message: 'Same-chunk NDJSON stream failure' })}\n`;
+    process.stdout.write(combined);
+    return;
+  }
+
+  if (mode === 'tool-repair-rate-limit') {
+    if (!stdinText.includes('<repair_request>')) {
+      process.stdout.write(
+        `${JSON.stringify({ type: 'text_delta', text: 'Forgot tool on attempt 1' })}\n`,
+      );
+      return;
+    }
+    process.stderr.write('Error: 429 quota exceeded during repair\n');
+    process.exit(1);
+  }
+
   if (mode === 'plain-text') {
     await writeSplitUtf8(['Xin chào', 'Dòng thứ hai: 42'], splitUtf8);
     return;

@@ -248,7 +248,7 @@ describe('cli-bridge v1.4 tool calling integration', () => {
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
       }
     }
   });
@@ -800,6 +800,18 @@ describe('cli-bridge v1.4 tool calling integration', () => {
       ),
     ).toBe(true);
     expect(Date.now() - t1).toBeLessThan(2000);
+    expect(
+      await waitForCondition(
+        () => {
+          const stats = streamSrv.handle.limiter.getStats();
+          return (
+            stats.active === 0 && stats.queued === 0 && readdirSync(streamSrv.tempRoot).length === 0
+          );
+        },
+        3000,
+        25,
+      ),
+    ).toBe(true);
 
     // 2. Abort mid-repair (pre-first-byte repair turn hangs)
     const pidDir2 = mkdtempSync(path.join(tmpdir(), 'cli-bridge-abort-repair-'));
@@ -844,7 +856,90 @@ describe('cli-bridge v1.4 tool calling integration', () => {
       ),
     ).toBe(true);
     expect(Date.now() - t2).toBeLessThan(2000);
+    expect(
+      await waitForCondition(
+        () => {
+          const stats = repairSrv.handle.limiter.getStats();
+          return (
+            stats.active === 0 && stats.queued === 0 && readdirSync(repairSrv.tempRoot).length === 0
+          );
+        },
+        3000,
+        25,
+      ),
+    ).toBe(true);
   }, 15000);
+
+  it('propagates same-chunk NDJSON error in tool-calling streaming mode without swallowing it or recording false success', async () => {
+    const profilesDir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-errchunk-profiles-'));
+    tempDirs.push(profilesDir);
+    const config = makeAllDriversConfig();
+    config.server.profilesDir = profilesDir;
+
+    const { baseUrl, handle } = await boot(config, {
+      ...process.env,
+      FAKE_CLI_MODE: 'tool-same-chunk-error',
+    });
+
+    const acc = handle.accountStore.create({ driver: 'claude', label: 'acc-same-chunk' });
+    handle.accountStore.updateRuntimeState(acc.id, { status: 'authenticated' });
+    const initialLastUsed = handle.accountStore.getById(acc.id)?.lastUsedAt;
+
+    const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'claude/sonnet',
+        stream: true,
+        tools: SAMPLE_TOOLS,
+        messages: [{ role: 'user', content: 'Stream with same-chunk NDJSON error' }],
+      }),
+    });
+    expect(res.status).toBe(200);
+    const rawSse = await res.text();
+
+    expect(rawSse).toContain('partial-chunk-');
+    expect(rawSse).toContain('"error"');
+    expect(rawSse).toContain('Same-chunk NDJSON stream failure');
+    expect(rawSse).toContain('data: [DONE]');
+    expect(rawSse).not.toContain('"finish_reason":"stop"');
+    expect(rawSse).not.toContain('"finish_reason":"tool_calls"');
+    expect(handle.accountStore.getById(acc.id)?.lastUsedAt).toBe(initialLastUsed);
+  });
+
+  it('records accountPool cooldown when 1-turn repair fails with 429 rate limit (non-stream and stream)', async () => {
+    for (const stream of [false, true]) {
+      const profilesDir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-repair429-profiles-'));
+      tempDirs.push(profilesDir);
+      const config = makeAllDriversConfig({ maxRepairAttempts: 1 });
+      config.server.profilesDir = profilesDir;
+
+      const { baseUrl, handle } = await boot(config, {
+        ...process.env,
+        FAKE_CLI_MODE: 'tool-repair-rate-limit',
+      });
+
+      const acc = handle.accountStore.create({ driver: 'claude', label: 'acc-repair-rl' });
+      handle.accountStore.updateRuntimeState(acc.id, { status: 'authenticated' });
+
+      const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'claude/sonnet',
+          stream,
+          tools: SAMPLE_TOOLS,
+          tool_choice: 'required',
+          messages: [{ role: 'user', content: 'Trigger repair rate limit' }],
+        }),
+      });
+      expect(res.status).toBe(429);
+      const updated = handle.accountStore.getById(acc.id);
+      expect(updated?.lastErrorCode).toBe('429');
+      expect((updated?.consecutiveErrors ?? 0) >= 1).toBe(true);
+      expect((updated?.cooldownUntil ?? 0) > Date.now()).toBe(true);
+    }
+  });
 
   it('passes redaction audit: zero prompt, tool schema, tool args, or role=tool secrets in logs while logging safe metadata', async () => {
     const logs: string[] = [];

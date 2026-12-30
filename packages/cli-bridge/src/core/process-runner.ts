@@ -11,7 +11,7 @@ export const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_SHIM_READ_BYTES = 32 * 1024;
 const MAX_PROBE_STDOUT_BYTES = 256 * 1024;
 const POSIX_KILL_ESCALATION_MS = 3000;
-const CLEANUP_MAX_RETRIES = 8;
+const CLEANUP_MAX_RETRIES = 20;
 const CLEANUP_RETRY_DELAY_MS = 50;
 
 const BLOCKED_ENV_EXACT_NAMES: ReadonlySet<string> = new Set([
@@ -403,7 +403,7 @@ function isRetryableCleanupError(error: unknown): boolean {
     return false;
   }
   const code = String(error.code);
-  return code === 'EBUSY' || code === 'EPERM' || code === 'ENOTEMPTY';
+  return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'ENOTEMPTY';
 }
 
 export async function removeDirWithRetry(dirPath: string): Promise<void> {

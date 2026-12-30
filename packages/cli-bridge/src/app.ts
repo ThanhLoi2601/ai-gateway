@@ -916,6 +916,11 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               repairRun.streamError
             ) {
               const rawErrText = combineErrorText(repairRun.streamError, repairRun.result.stderr);
+              const kind: CliFailureKind = classifyCliError(
+                rawErrText,
+                repairRun.result.exitCode,
+                repairRun.result.abortReason,
+              );
               const failure = classifyProcessFailure(
                 rawErrText,
                 repairRun.result.exitCode,
@@ -923,11 +928,26 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                 target.driverId,
                 apiKey,
               );
+              if (kind === 'rate_limit' && account) {
+                accountPool.recordRateLimit(account.id);
+              } else if (kind === 'auth_expired' && account) {
+                accountPool.recordAuthExpired(account.id);
+              }
+              const repairFailure =
+                selection.mode === 'pinned' && kind === 'auth_expired'
+                  ? {
+                      status: 503 as const,
+                      type: 'api_error',
+                      code: 'account_auth_expired',
+                      message: failure.message,
+                    }
+                  : failure;
               logger.warn('cli_repair_failed', {
                 requestId,
                 driver: target.driverId,
                 accountLabel: account?.label ?? 'system-default',
-                status: failure.status,
+                kind,
+                status: repairFailure.status,
                 exitCode: repairRun.result.exitCode,
                 abortReason: repairRun.result.abortReason,
                 repairAttempted: true,
@@ -935,12 +955,12 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               });
               cleanupResources();
               setBridgeHeaders(account, rotations);
-              if (failure.retryAfter) {
-                c.header('Retry-After', failure.retryAfter);
+              if ('retryAfter' in repairFailure && repairFailure.retryAfter) {
+                c.header('Retry-After', repairFailure.retryAfter);
               }
               return c.json(
-                openAIError(failure.message, failure.type, failure.code),
-                failure.status,
+                openAIError(repairFailure.message, repairFailure.type, repairFailure.code),
+                repairFailure.status,
               );
             }
 
@@ -1607,6 +1627,11 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                   repairDrain.preFirstByteError,
                   repairResult.stderr,
                 );
+                const kind: CliFailureKind = classifyCliError(
+                  rawErrText,
+                  repairResult.exitCode,
+                  repairResult.abortReason,
+                );
                 const failure = classifyProcessFailure(
                   rawErrText,
                   repairResult.exitCode,
@@ -1614,11 +1639,26 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                   target.driverId,
                   apiKey,
                 );
+                if (kind === 'rate_limit' && account) {
+                  accountPool.recordRateLimit(account.id);
+                } else if (kind === 'auth_expired' && account) {
+                  accountPool.recordAuthExpired(account.id);
+                }
+                const repairFailure =
+                  selection.mode === 'pinned' && kind === 'auth_expired'
+                    ? {
+                        status: 503 as const,
+                        type: 'api_error',
+                        code: 'account_auth_expired',
+                        message: failure.message,
+                      }
+                    : failure;
                 logger.warn('cli_repair_failed', {
                   requestId,
                   driver: target.driverId,
                   accountLabel: account?.label ?? 'system-default',
-                  status: failure.status,
+                  kind,
+                  status: repairFailure.status,
                   exitCode: repairResult.exitCode,
                   abortReason: repairResult.abortReason,
                   repairAttempted: true,
@@ -1626,12 +1666,12 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                 });
                 cleanupResources();
                 setBridgeHeaders(account, rotations);
-                if (failure.retryAfter) {
-                  c.header('Retry-After', failure.retryAfter);
+                if ('retryAfter' in repairFailure && repairFailure.retryAfter) {
+                  c.header('Retry-After', repairFailure.retryAfter);
                 }
                 return c.json(
-                  openAIError(failure.message, failure.type, failure.code),
-                  failure.status,
+                  openAIError(repairFailure.message, repairFailure.type, repairFailure.code),
+                  repairFailure.status,
                 );
               }
             }
@@ -1888,6 +1928,10 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                 if (event) {
                   emitOutbound(event);
                 }
+              }
+
+              if (!streamError && activeDrain.preFirstByteError) {
+                streamError = activeDrain.preFirstByteError;
               }
 
               let exhausted = activeDrain.stdoutExhausted;

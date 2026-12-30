@@ -33,6 +33,22 @@ describe('auth & config loader', () => {
     expect(cfg.server.queueTimeoutMs).toBe(15000);
     expect(cfg.drivers.agy.binaryPath).toBe('agy');
     expect(cfg.drivers.opencode.binaryPath).toBe('opencode');
+    expect(cfg.toolCalling).toEqual({
+      enabled: true,
+      tagName: 'gw_tool_call',
+      maxToolSchemaBytes: 49152,
+      hardMaxToolSchemaBytes: 98304,
+      maxToolDescriptionChars: 300,
+      maxSingleToolCallBytes: 262144,
+      maxRepairAttempts: 1,
+      perDriver: {
+        agy: true,
+        claude: true,
+        gemini: true,
+        codex: true,
+        opencode: true,
+      },
+    });
   });
 
   it('loads YAML config and applies environment variable overrides', () => {
@@ -164,5 +180,84 @@ describe('auth & config loader', () => {
     });
     expect(envCfg.server.toolsDir).toBe(path.join(os.homedir(), 'custom-tools'));
     expect(envCfg.server.profilesDir).toBe(path.join(os.homedir(), 'custom-profiles'));
+  });
+
+  it('loads toolCalling YAML config, applies env overrides, and validates bounds/tagName', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-toolcfg-'));
+    tempDirs.push(dir);
+    const yamlPath = path.join(dir, 'tools.yaml');
+    writeFileSync(
+      yamlPath,
+      [
+        'toolCalling:',
+        '  enabled: true',
+        '  tagName: custom_tool_99',
+        '  maxToolSchemaBytes: 32768',
+        '  hardMaxToolSchemaBytes: 65536',
+        '  maxToolDescriptionChars: 240',
+        '  maxSingleToolCallBytes: 131072',
+        '  maxRepairAttempts: 0',
+        '  perDriver:',
+        '    codex: false',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const cfg = loadBridgeConfig({ cwd: dir, env: { CLI_BRIDGE_CONFIG_PATH: yamlPath } });
+    expect(cfg.toolCalling.enabled).toBe(true);
+    expect(cfg.toolCalling.tagName).toBe('custom_tool_99');
+    expect(cfg.toolCalling.maxToolSchemaBytes).toBe(32768);
+    expect(cfg.toolCalling.hardMaxToolSchemaBytes).toBe(65536);
+    expect(cfg.toolCalling.maxToolDescriptionChars).toBe(240);
+    expect(cfg.toolCalling.maxSingleToolCallBytes).toBe(131072);
+    expect(cfg.toolCalling.maxRepairAttempts).toBe(0);
+    expect(cfg.toolCalling.perDriver.codex).toBe(false);
+    expect(cfg.toolCalling.perDriver.agy).toBe(true);
+
+    const envOverridden = loadBridgeConfig({
+      cwd: dir,
+      env: {
+        CLI_BRIDGE_CONFIG_PATH: yamlPath,
+        CLI_BRIDGE_TOOL_CALLING_ENABLED: 'false',
+        CLI_BRIDGE_MAX_TOOL_SCHEMA_BYTES: '16384',
+      },
+    });
+    expect(envOverridden.toolCalling.enabled).toBe(false);
+    expect(envOverridden.toolCalling.maxToolSchemaBytes).toBe(16384);
+
+    // Example YAML in package root must parse cleanly.
+    const exampleCfg = loadBridgeConfig({
+      cwd: dir,
+      env: {
+        CLI_BRIDGE_CONFIG_PATH: path.resolve('packages', 'cli-bridge', 'cli-bridge.example.yaml'),
+      },
+    });
+    expect(exampleCfg.toolCalling.tagName).toBe('gw_tool_call');
+    expect(exampleCfg.toolCalling.enabled).toBe(true);
+
+    // Invalid tagName rejected.
+    const badTagYaml = path.join(dir, 'bad-tag.yaml');
+    writeFileSync(badTagYaml, 'toolCalling:\n  tagName: Invalid-Tag!\n', 'utf8');
+    expect(() =>
+      loadBridgeConfig({ cwd: dir, env: { CLI_BRIDGE_CONFIG_PATH: badTagYaml } }),
+    ).toThrow(/tagName/);
+
+    // maxRepairAttempts outside 0..1 rejected.
+    const badRepairYaml = path.join(dir, 'bad-repair.yaml');
+    writeFileSync(badRepairYaml, 'toolCalling:\n  maxRepairAttempts: 2\n', 'utf8');
+    expect(() =>
+      loadBridgeConfig({ cwd: dir, env: { CLI_BRIDGE_CONFIG_PATH: badRepairYaml } }),
+    ).toThrow(/maxRepairAttempts/);
+
+    // hardMaxToolSchemaBytes < maxToolSchemaBytes rejected.
+    const badBudgetYaml = path.join(dir, 'bad-budget.yaml');
+    writeFileSync(
+      badBudgetYaml,
+      'toolCalling:\n  maxToolSchemaBytes: 50000\n  hardMaxToolSchemaBytes: 40000\n',
+      'utf8',
+    );
+    expect(() =>
+      loadBridgeConfig({ cwd: dir, env: { CLI_BRIDGE_CONFIG_PATH: badBudgetYaml } }),
+    ).toThrow(/hardMaxToolSchemaBytes/);
   });
 });

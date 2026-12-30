@@ -96,6 +96,9 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
   const drivers: Record<string, unknown> = isRecord(rawConfig.drivers)
     ? { ...rawConfig.drivers }
     : {};
+  const toolCalling: Record<string, unknown> = isRecord(rawConfig.toolCalling)
+    ? { ...rawConfig.toolCalling }
+    : {};
 
   if (env.CLI_BRIDGE_HOST?.trim()) {
     server.host = env.CLI_BRIDGE_HOST.trim();
@@ -205,7 +208,23 @@ export function loadBridgeConfig(options: LoadBridgeConfigOptions = {}): BridgeC
     }
   }
 
-  const parsed = bridgeConfigSchema.safeParse({ server, drivers });
+  const toolCallingEnabled = parseOptionalBoolean(
+    env.CLI_BRIDGE_TOOL_CALLING_ENABLED,
+    'CLI_BRIDGE_TOOL_CALLING_ENABLED',
+  );
+  if (toolCallingEnabled !== undefined) {
+    toolCalling.enabled = toolCallingEnabled;
+  }
+
+  const maxToolSchemaBytes = parseOptionalInt(
+    env.CLI_BRIDGE_MAX_TOOL_SCHEMA_BYTES,
+    'CLI_BRIDGE_MAX_TOOL_SCHEMA_BYTES',
+  );
+  if (maxToolSchemaBytes !== undefined) {
+    toolCalling.maxToolSchemaBytes = maxToolSchemaBytes;
+  }
+
+  const parsed = bridgeConfigSchema.safeParse({ server, drivers, toolCalling });
   if (!parsed.success) {
     const details = parsed.error.issues
       .map((issue) => `${issue.path.join('.') || 'config'}: ${issue.message}`)

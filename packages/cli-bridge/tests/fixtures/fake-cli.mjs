@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 
@@ -262,8 +262,23 @@ async function main() {
   }
 
   if (mode === 'inspect') {
+    const cwdFiles = {};
+    const walkCwd = (dir, prefix = '') => {
+      for (const entry of readdirSync(dir)) {
+        const full = path.join(dir, entry);
+        const rel = prefix ? `${prefix}/${entry}` : entry;
+        if (statSync(full).isDirectory()) {
+          walkCwd(full, rel);
+        } else {
+          cwdFiles[rel] = readFileSync(full, 'utf8');
+        }
+      }
+    };
+    walkCwd(process.cwd());
+
     const info = {
       cwd: process.cwd(),
+      cwdFiles,
       argv: args,
       stdin: stdinText,
       envCheck: {
@@ -274,6 +289,225 @@ async function main() {
       },
     };
     process.stdout.write(`${JSON.stringify({ type: 'text_delta', text: JSON.stringify(info) })}\n`);
+    return;
+  }
+
+  if (mode === 'tool-multi-turn') {
+    const hasToolResult = stdinText.includes('<gw_tool_result id=');
+    if (hasToolResult) {
+      const secretEcho =
+        process.env.FAKE_CLI_FINAL_TEXT || 'Final answer: package is unified-ai-provider.';
+      await writeSplitUtf8(
+        [
+          JSON.stringify({ type: 'text_delta', text: secretEcho }),
+          JSON.stringify({ type: 'result', usage: { input_tokens: 30, output_tokens: 12 } }),
+        ],
+        splitUtf8,
+      );
+      return;
+    }
+
+    const preamble = process.env.FAKE_CLI_PREAMBLE || '';
+    const filePath = process.env.FAKE_CLI_TOOL_FILE || 'package.json';
+    const toolPayload = `<gw_tool_call>\n{"name":"read","arguments":{"filePath":${JSON.stringify(filePath)}}}\n</gw_tool_call>`;
+    const lines = [];
+    if (preamble.length > 0) {
+      lines.push(JSON.stringify({ type: 'text_delta', text: preamble }));
+    }
+    lines.push(JSON.stringify({ type: 'text_delta', text: toolPayload }));
+    lines.push(JSON.stringify({ type: 'result', usage: { input_tokens: 20, output_tokens: 14 } }));
+    await writeSplitUtf8(lines, splitUtf8);
+    return;
+  }
+
+  if (mode === 'tool-parallel') {
+    const payload = [
+      'Inspecting workspace in parallel:\n',
+      '<gw_tool_call>{"name":"read","arguments":{"filePath":"package.json"}}</gw_tool_call>',
+      '<gw_tool_call>{"name":"grep","arguments":{"pattern":"toolCalling"}}</gw_tool_call>',
+      '<gw_tool_call>{"name":"glob","arguments":{"pattern":"src/**/*.ts"}}</gw_tool_call>',
+    ].join('');
+    await writeSplitUtf8(
+      [
+        JSON.stringify({ type: 'text_delta', text: payload }),
+        JSON.stringify({ type: 'result', usage: { input_tokens: 25, output_tokens: 30 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'tool-repair-malformed-json') {
+    if (stdinText.includes('<repair_request>')) {
+      await writeSplitUtf8(
+        [
+          JSON.stringify({
+            type: 'text_delta',
+            text: '<gw_tool_call>{"name":"read","arguments":{"filePath":"repaired.ts"}}</gw_tool_call>',
+          }),
+          JSON.stringify({ type: 'result', usage: { input_tokens: 18, output_tokens: 10 } }),
+        ],
+        splitUtf8,
+      );
+      return;
+    }
+    await writeSplitUtf8(
+      [
+        JSON.stringify({
+          type: 'text_delta',
+          text: '<gw_tool_call>{invalid json payload}</gw_tool_call>',
+        }),
+        JSON.stringify({ type: 'result', usage: { input_tokens: 12, output_tokens: 6 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'tool-repair-missing-required') {
+    if (stdinText.includes('<repair_request>')) {
+      await writeSplitUtf8(
+        [
+          JSON.stringify({
+            type: 'text_delta',
+            text: '<gw_tool_call>{"name":"read","arguments":{"filePath":"required-repaired.ts"}}</gw_tool_call>',
+          }),
+          JSON.stringify({ type: 'result', usage: { input_tokens: 19, output_tokens: 11 } }),
+        ],
+        splitUtf8,
+      );
+      return;
+    }
+    await writeSplitUtf8(
+      [
+        JSON.stringify({
+          type: 'text_delta',
+          text: 'I forgot to invoke a tool on attempt 1.',
+        }),
+        JSON.stringify({ type: 'result', usage: { input_tokens: 10, output_tokens: 8 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'tool-always-invalid') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({
+          type: 'text_delta',
+          text: '<gw_tool_call>{still broken json}</gw_tool_call>',
+        }),
+        JSON.stringify({ type: 'result', usage: { input_tokens: 11, output_tokens: 7 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'tool-always-plain') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({
+          type: 'text_delta',
+          text: 'Plain response with literal <gw_tool_call>{"name":"read","arguments":{}}</gw_tool_call> tag.',
+        }),
+        JSON.stringify({ type: 'result', usage: { input_tokens: 10, output_tokens: 9 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'tool-always-plain-no-tags') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({
+          type: 'text_delta',
+          text: 'Plain response without any tool call.',
+        }),
+        JSON.stringify({ type: 'result', usage: { input_tokens: 10, output_tokens: 7 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'tool-native-suppressed') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({
+          type: 'tool_use',
+          name: 'Bash',
+          input: { command: 'echo SECRET_NATIVE_TOOL_ARG_DO_NOT_LOG' },
+        }),
+        JSON.stringify({
+          functionCall: {
+            name: 'read_file',
+            args: { path: 'SECRET_NATIVE_GEMINI_PATH' },
+          },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: {
+            type: 'command_execution',
+            command: 'cat SECRET_CODEX_CMD_ARG',
+          },
+        }),
+        JSON.stringify({
+          type: 'text_delta',
+          text: '<gw_tool_call>{"name":"read","arguments":{"filePath":"safe.ts"}}</gw_tool_call>',
+        }),
+        JSON.stringify({ type: 'result', usage: { input_tokens: 16, output_tokens: 9 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'tool-repair-hang') {
+    if (!stdinText.includes('<repair_request>')) {
+      process.stdout.write(
+        `${JSON.stringify({ type: 'text_delta', text: 'Forgot tool on attempt 1' })}\n`,
+      );
+      return;
+    }
+    const child = spawn(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 30000);'],
+      { stdio: 'ignore' },
+    );
+    if (process.env.FAKE_CLI_PID_FILE) {
+      writeFileSync(
+        process.env.FAKE_CLI_PID_FILE,
+        JSON.stringify({ parentPid: process.pid, childPid: child.pid }),
+        'utf8',
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30000));
+    return;
+  }
+
+  if (mode === 'tool-stream-hang') {
+    const child = spawn(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 30000);'],
+      { stdio: 'ignore' },
+    );
+    if (process.env.FAKE_CLI_PID_FILE) {
+      writeFileSync(
+        process.env.FAKE_CLI_PID_FILE,
+        JSON.stringify({ parentPid: process.pid, childPid: child.pid }),
+        'utf8',
+      );
+    }
+    process.stdout.write(
+      `${JSON.stringify({
+        type: 'text_delta',
+        text: 'Streaming... <gw_tool_call>{"name":"read","arguments":{"filePath":"partial.ts"}}</gw_tool_call>',
+      })}\n`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30000));
     return;
   }
 

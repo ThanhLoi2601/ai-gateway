@@ -236,6 +236,157 @@ export function extractPolymorphicDelta(
   return events.length > 0 ? events : [{ type: 'ignore' }];
 }
 
+const NATIVE_TOOL_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'tool_use',
+  'tool_call',
+  'tool_result',
+  'tool',
+  'function_call',
+  'functioncall',
+  'command_execution',
+  'mcp_tool_call',
+  'tool_use_delta',
+  'input_json_delta',
+]);
+
+const NATIVE_TOOL_ITEM_TYPES: ReadonlySet<string> = new Set([
+  'command_execution',
+  'mcp_tool_call',
+  'tool_use',
+  'tool_call',
+  'tool_result',
+  'function_call',
+  'functioncall',
+  'file_change',
+  'web_search',
+]);
+
+const NATIVE_TOOL_CONTENT_BLOCK_TYPES: ReadonlySet<string> = new Set([
+  'tool_use',
+  'server_tool_use',
+  'mcp_tool_use',
+  'tool_call',
+  'function_call',
+  'functioncall',
+  'command_execution',
+]);
+
+export interface NativeToolDetectionResult {
+  suppressed: boolean;
+  dropEntireEvent: boolean;
+  eventKind: string;
+}
+
+function contentArrayHasNativeTool(content: unknown): string | null {
+  if (!Array.isArray(content)) {
+    return null;
+  }
+  for (const block of content) {
+    if (!isRecord(block)) {
+      continue;
+    }
+    if (
+      typeof block.type === 'string' &&
+      NATIVE_TOOL_CONTENT_BLOCK_TYPES.has(block.type.toLowerCase())
+    ) {
+      return block.type;
+    }
+    if (isRecord(block.functionCall) || isRecord(block.function_call)) {
+      return 'functionCall';
+    }
+  }
+  return null;
+}
+
+export function detectNativeToolEvent(
+  parsed: Record<string, unknown>,
+): NativeToolDetectionResult | null {
+  const topType = typeof parsed.type === 'string' ? parsed.type : '';
+  const topTypeLower = topType.toLowerCase();
+
+  if (topTypeLower.length > 0 && NATIVE_TOOL_EVENT_TYPES.has(topTypeLower)) {
+    return { suppressed: true, dropEntireEvent: true, eventKind: topType };
+  }
+
+  if (isRecord(parsed.functionCall) || isRecord(parsed.function_call)) {
+    return { suppressed: true, dropEntireEvent: true, eventKind: 'functionCall' };
+  }
+
+  if (isRecord(parsed.tool_use) || isRecord(parsed.command_execution)) {
+    return {
+      suppressed: true,
+      dropEntireEvent: true,
+      eventKind: isRecord(parsed.command_execution) ? 'command_execution' : 'tool_use',
+    };
+  }
+
+  // Claude stream_event wrappers (content_block_start tool_use / content_block_delta input_json_delta)
+  if (topType === 'stream_event' && isRecord(parsed.event)) {
+    const inner = parsed.event;
+    const innerType = typeof inner.type === 'string' ? inner.type : '';
+    if (innerType === 'content_block_start' && isRecord(inner.content_block)) {
+      const blockType =
+        typeof inner.content_block.type === 'string' ? inner.content_block.type : '';
+      if (NATIVE_TOOL_CONTENT_BLOCK_TYPES.has(blockType.toLowerCase())) {
+        return { suppressed: true, dropEntireEvent: true, eventKind: blockType };
+      }
+    }
+    if (innerType === 'content_block_delta' && isRecord(inner.delta)) {
+      const deltaType = typeof inner.delta.type === 'string' ? inner.delta.type : '';
+      if (deltaType === 'input_json_delta') {
+        return { suppressed: true, dropEntireEvent: true, eventKind: 'input_json_delta' };
+      }
+    }
+  }
+
+  // Agy step_update native tool steps
+  if (parsed.event === 'step_update' && isRecord(parsed.step_update)) {
+    const stepType =
+      typeof parsed.step_update.step_type === 'string' ? parsed.step_update.step_type : '';
+    const stepTypeLower = stepType.toLowerCase();
+    if (
+      stepTypeLower.length > 0 &&
+      (NATIVE_TOOL_ITEM_TYPES.has(stepTypeLower) ||
+        stepTypeLower === 'run_command' ||
+        stepTypeLower.includes('tool'))
+    ) {
+      return { suppressed: true, dropEntireEvent: true, eventKind: stepType };
+    }
+  }
+
+  // Codex item.* events (command_execution, mcp_tool_call, file_change, etc.)
+  if (isRecord(parsed.item) && typeof parsed.item.type === 'string') {
+    const itemType = parsed.item.type;
+    if (NATIVE_TOOL_ITEM_TYPES.has(itemType.toLowerCase())) {
+      return { suppressed: true, dropEntireEvent: true, eventKind: itemType };
+    }
+  }
+
+  // OpenCode part events with tool invocations
+  if (isRecord(parsed.part) && typeof parsed.part.type === 'string') {
+    const partType = parsed.part.type;
+    const partTypeLower = partType.toLowerCase();
+    if (
+      partTypeLower === 'tool' ||
+      partTypeLower === 'tool-invocation' ||
+      NATIVE_TOOL_EVENT_TYPES.has(partTypeLower)
+    ) {
+      return { suppressed: true, dropEntireEvent: true, eventKind: partType };
+    }
+  }
+
+  // Composite assistant/message payloads that may contain both text and native tool_use/functionCall blocks
+  const msgContentKind =
+    (isRecord(parsed.message) ? contentArrayHasNativeTool(parsed.message.content) : null) ??
+    contentArrayHasNativeTool(parsed.content) ??
+    contentArrayHasNativeTool(parsed.parts);
+  if (msgContentKind) {
+    return { suppressed: true, dropEntireEvent: false, eventKind: msgContentKind };
+  }
+
+  return null;
+}
+
 export class NdjsonStreamParser {
   private readonly driver: Pick<CliDriver, 'mapNdjsonEvent'>;
   private readonly outputMode: OutputMode;
@@ -292,6 +443,20 @@ export class NdjsonStreamParser {
       }
 
       if (parsedAsObject && isRecord(parsed)) {
+        const nativeTool = detectNativeToolEvent(parsed);
+        if (nativeTool?.dropEntireEvent) {
+          events.push({
+            type: 'native_tool_suppressed',
+            eventKind: nativeTool.eventKind,
+          });
+          continue;
+        }
+        if (nativeTool) {
+          events.push({
+            type: 'native_tool_suppressed',
+            eventKind: nativeTool.eventKind,
+          });
+        }
         const mapped = this.driver.mapNdjsonEvent(parsed, this.state);
         for (const event of mapped) {
           if (event.type !== 'ignore') {

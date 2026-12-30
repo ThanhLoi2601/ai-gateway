@@ -10,7 +10,19 @@ import type {
   CliDriver,
   DriverParseState,
   DriverRunOptions,
+  IsolatedTempFile,
 } from '../core/types.js';
+
+const GEMINI_ISOLATED_SETTINGS_JSON = JSON.stringify(
+  {
+    mcpServers: {},
+    tools: {
+      exclude: ['*'],
+    },
+  },
+  null,
+  2,
+);
 
 export const geminiDriver: CliDriver = {
   id: 'gemini',
@@ -27,6 +39,15 @@ export const geminiDriver: CliDriver = {
     }
 
     return args;
+  },
+
+  buildTempFiles(): IsolatedTempFile[] {
+    return [
+      {
+        relativePath: '.gemini/settings.json',
+        content: GEMINI_ISOLATED_SETTINGS_JSON,
+      },
+    ];
   },
 
   mapNdjsonEvent(parsed: Record<string, unknown>, state: DriverParseState): BridgeStreamEvent[] {

@@ -399,7 +399,10 @@ export class ToolCallStreamParser {
         }
 
         const addedBytes = Buffer.byteLength(remaining, 'utf8');
-        if (this.toolBufBytes + addedBytes > this.maxSingleToolCallBytes) {
+        if (
+          this.toolBufBytes + addedBytes >
+          this.maxSingleToolCallBytes + this.closeTag.length - 1
+        ) {
           this.recordParseError(
             {
               code: 'tool_call_too_large',
@@ -458,27 +461,38 @@ export class ToolCallStreamParser {
       this.pendingTagBuf = '';
     } else if (this.state === 'IN_TOOL_CALL') {
       const candidate = stripTrailingPartialTag(this.toolBuf, this.closeTag);
-      const validation = parseAndValidateToolCall(
-        candidate,
-        this.allowedToolNames,
-        this.forcedToolName,
-        this.tagName,
-      );
-      if (validation.ok) {
-        this.emitValidToolCall(validation.name, validation.arguments, events);
-      } else {
-        const code =
-          validation.error.code === 'invalid_json' ? 'unclosed_tag' : validation.error.code;
+      const candidateBytes = Buffer.byteLength(candidate, 'utf8');
+      if (candidateBytes > this.maxSingleToolCallBytes) {
         this.recordParseError(
           {
-            code,
-            message:
-              code === 'unclosed_tag'
-                ? `Reached EOF before closing </${this.tagName}> tag with incomplete JSON`
-                : validation.error.message,
+            code: 'tool_call_too_large',
+            message: `Single tool call block (${candidateBytes} bytes) exceeds maxSingleToolCallBytes (${this.maxSingleToolCallBytes} bytes)`,
           },
           events,
         );
+      } else {
+        const validation = parseAndValidateToolCall(
+          candidate,
+          this.allowedToolNames,
+          this.forcedToolName,
+          this.tagName,
+        );
+        if (validation.ok) {
+          this.emitValidToolCall(validation.name, validation.arguments, events);
+        } else {
+          const code =
+            validation.error.code === 'invalid_json' ? 'unclosed_tag' : validation.error.code;
+          this.recordParseError(
+            {
+              code,
+              message:
+                code === 'unclosed_tag'
+                  ? `Reached EOF before closing </${this.tagName}> tag with incomplete JSON`
+                  : validation.error.message,
+            },
+            events,
+          );
+        }
       }
       this.toolBuf = '';
       this.toolBufBytes = 0;

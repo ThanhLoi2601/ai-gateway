@@ -27,6 +27,7 @@ export const claudeDriver: CliDriver = {
       '--include-partial-messages',
       '--tools',
       '',
+      '--strict-mcp-config',
       '--permission-mode',
       'plan',
       '--max-turns',

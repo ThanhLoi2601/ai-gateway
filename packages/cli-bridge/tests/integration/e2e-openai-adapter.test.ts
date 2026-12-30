@@ -181,4 +181,177 @@ describe('E2E: cli-bridge with ai-gateway OpenAIUpstreamAdapter', () => {
       expect(classifyRetryability(rejected.reason).fallbackNextTarget).toBe(true);
     }
   }, 15000);
+
+  it('runs a full 2-turn tool_calls -> role=tool -> final answer E2E flow via ai-gateway OpenAIUpstreamAdapter (non-stream & stream)', async () => {
+    const baseUrl = await bootBridge({
+      FAKE_CLI_MODE: 'tool-multi-turn',
+      FAKE_CLI_SPLIT_UTF8: '1',
+      FAKE_CLI_PREAMBLE: 'Checking package.json...\n',
+    });
+    const adapter = new OpenAIUpstreamAdapter();
+    const ctx = {
+      providerId: 'host-cli-bridge',
+      providerConfig: {
+        type: 'openai_compat' as const,
+        baseUrl,
+        keys: [{ label: 'bridge', apiKey: 'e2e-bridge-api-key-123456' }],
+        supportsStreamIncludeUsage: true,
+      },
+      credential: { label: 'bridge', apiKey: 'e2e-bridge-api-key-123456' },
+      serverConfig: {
+        connectTimeoutMs: 5000,
+        requestTimeoutMs: 15000,
+        defaultMaxTokens: 4096,
+      },
+      signal: new AbortController().signal,
+    };
+
+    const tools = [
+      {
+        name: 'read',
+        description: 'Read a file from the workspace.',
+        inputSchema: {
+          type: 'object',
+          required: ['filePath'],
+          properties: {
+            filePath: { type: 'string' },
+          },
+        },
+      },
+    ];
+
+    // 1. Non-stream Turn 1 -> tool_use
+    const nsTurn1 = await adapter.invoke(
+      {
+        requestId: 'req-e2e-tool-ns-1',
+        model: 'agy/gemini-2.5-pro',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Read package.json' }] }],
+        tools,
+        stream: false,
+      },
+      ctx,
+    );
+    expect(nsTurn1.finishReason).toBe('tool_calls');
+    const toolUseBlock = nsTurn1.content.find((b) => b.type === 'tool_use');
+    expect(toolUseBlock).toBeDefined();
+    if (!toolUseBlock || toolUseBlock.type !== 'tool_use') {
+      throw new Error('Expected tool_use block');
+    }
+    expect(toolUseBlock.id).toMatch(/^call_[A-Za-z0-9_-]{16}$/);
+    expect(toolUseBlock.name).toBe('read');
+    expect(toolUseBlock.input).toEqual({ filePath: 'package.json' });
+
+    // 2. Non-stream Turn 2 -> tool_result -> final answer
+    const nsTurn2 = await adapter.invoke(
+      {
+        requestId: 'req-e2e-tool-ns-2',
+        model: 'agy/gemini-2.5-pro',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Read package.json' }] },
+          { role: 'assistant', content: nsTurn1.content },
+          {
+            role: 'tool',
+            content: [
+              {
+                type: 'tool_result',
+                toolUseId: toolUseBlock.id,
+                content: '{"name":"unified-ai-provider"}',
+              },
+            ],
+          },
+        ],
+        tools,
+        stream: false,
+      },
+      ctx,
+    );
+    expect(nsTurn2.finishReason).toBe('stop');
+    expect(nsTurn2.content).toEqual([
+      { type: 'text', text: 'Final answer: package is unified-ai-provider.' },
+    ]);
+
+    // 3. Streaming SSE Turn 1 -> tool_call_start / tool_call_delta / tool_call_end / done(tool_calls)
+    const stream1 = await adapter.invokeStream(
+      {
+        requestId: 'req-e2e-tool-s-1',
+        model: 'agy/gemini-2.5-pro',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'Read package.json' }] }],
+        tools,
+        stream: true,
+      },
+      ctx,
+    );
+    let preambleText = '';
+    let startedCall: { id: string; name: string; index: number } | undefined;
+    let argsAccum = '';
+    let endedIndex: number | undefined;
+    let turn1FinishReason: string | undefined;
+
+    for await (const event of stream1) {
+      if (event.type === 'text_delta') {
+        preambleText += event.text;
+      } else if (event.type === 'tool_call_start') {
+        startedCall = { id: event.id, name: event.name, index: event.index };
+      } else if (event.type === 'tool_call_delta') {
+        argsAccum += event.argumentsDelta;
+      } else if (event.type === 'tool_call_end') {
+        endedIndex = event.index;
+      } else if (event.type === 'done') {
+        turn1FinishReason = event.finishReason;
+      }
+    }
+    expect(preambleText).toBe('Checking package.json...\n');
+    expect(startedCall?.name).toBe('read');
+    expect(startedCall?.index).toBe(0);
+    expect(startedCall?.id).toMatch(/^call_[A-Za-z0-9_-]{16}$/);
+    expect(JSON.parse(argsAccum)).toEqual({ filePath: 'package.json' });
+    expect(endedIndex).toBe(0);
+    expect(turn1FinishReason).toBe('tool_calls');
+
+    // 4. Streaming SSE Turn 2 -> final answer + done(stop)
+    const stream2 = await adapter.invokeStream(
+      {
+        requestId: 'req-e2e-tool-s-2',
+        model: 'agy/gemini-2.5-pro',
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'Read package.json' }] },
+          {
+            role: 'assistant',
+            content: [
+              {
+                type: 'tool_use',
+                id: startedCall?.id ?? 'call_fallback',
+                name: 'read',
+                input: { filePath: 'package.json' },
+              },
+            ],
+          },
+          {
+            role: 'tool',
+            content: [
+              {
+                type: 'tool_result',
+                toolUseId: startedCall?.id ?? 'call_fallback',
+                content: '{"name":"unified-ai-provider"}',
+              },
+            ],
+          },
+        ],
+        tools,
+        stream: true,
+      },
+      ctx,
+    );
+    let finalStreamText = '';
+    let turn2FinishReason: string | undefined;
+    for await (const event of stream2) {
+      if (event.type === 'text_delta') {
+        finalStreamText += event.text;
+      } else if (event.type === 'done') {
+        turn2FinishReason = event.finishReason;
+      }
+    }
+    expect(finalStreamText).toBe('Final answer: package is unified-ai-provider.');
+    expect(turn2FinishReason).toBe('stop');
+  }, 15000);
 });

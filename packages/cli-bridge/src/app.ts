@@ -20,8 +20,21 @@ import {
 } from './core/chat-request-schema.js';
 import { ConcurrencyLimitError, ConcurrencyLimiter } from './core/concurrency.js';
 import { NdjsonStreamParser, estimateHeuristicUsage } from './core/ndjson-parser.js';
-import { runCliProcess } from './core/process-runner.js';
+import { type CliProcessHandle, runCliProcess } from './core/process-runner.js';
 import { type PromptMessage, formatPromptForStdin } from './core/prompt-formatter.js';
+import {
+  type ParsedToolCall,
+  type ToolCallParserOptions,
+  ToolCallStreamParser,
+  formatToolCallSseDeltas,
+  parseToolCallsFromText,
+} from './core/tool-call-parser.js';
+import {
+  type SerializedToolPrompt,
+  ToolSerializationError,
+  buildToolRepairPrompt,
+  serializeToolPrompt,
+} from './core/tool-prompt-serializer.js';
 import {
   type BridgeLogger,
   type BridgeStreamEvent,
@@ -52,6 +65,13 @@ export interface BridgeAppOptions {
   tempRootDir?: string;
 }
 
+type OutboundToolStreamEvent =
+  | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
+  | { type: 'tool_call'; toolCall: ParsedToolCall };
+
+const REQUIRED_REASONING_BUFFER_MAX_BYTES = 16384;
+
 function openAIError(message: string, type: string, code: string, param: string | null = null) {
   return {
     error: {
@@ -63,41 +83,48 @@ function openAIError(message: string, type: string, code: string, param: string 
   };
 }
 
-function checkToolsRejection(rawBody: Record<string, unknown>): Response | null {
-  if (Array.isArray(rawBody.tools) && rawBody.tools.length > 0) {
-    return new Response(
-      JSON.stringify(
-        openAIError(
-          'CLI Bridge only supports text chat completions and does not support client-side tool calling (tools/functions).',
-          'invalid_request_error',
-          'tools_not_supported',
-          'tools',
-        ),
-      ),
-      {
-        status: 400,
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      },
-    );
-  }
+function toolsNotSupportedResponse(param: string): Response {
+  const message =
+    param === 'messages'
+      ? 'CLI Bridge tool calling is disabled for this driver and does not accept tool messages or tool_calls history.'
+      : 'CLI Bridge tool calling is disabled (or legacy functions are not supported) for this driver.';
+  return new Response(
+    JSON.stringify(openAIError(message, 'invalid_request_error', 'tools_not_supported', param)),
+    {
+      status: 400,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    },
+  );
+}
 
+function checkLegacyFunctionsRejection(rawBody: Record<string, unknown>): Response | null {
   if (Array.isArray(rawBody.functions) && rawBody.functions.length > 0) {
-    return new Response(
-      JSON.stringify(
-        openAIError(
-          'CLI Bridge only supports text chat completions and does not support client-side tool calling (tools/functions).',
-          'invalid_request_error',
-          'tools_not_supported',
-          'functions',
-        ),
-      ),
-      {
-        status: 400,
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      },
-    );
+    return toolsNotSupportedResponse('functions');
   }
+  if (Array.isArray(rawBody.messages)) {
+    for (const msg of rawBody.messages) {
+      if (!isRecord(msg)) {
+        continue;
+      }
+      const role = typeof msg.role === 'string' ? msg.role : '';
+      const hasFunctionCall = msg.function_call !== undefined && msg.function_call !== null;
+      if (role === 'function' || hasFunctionCall) {
+        return toolsNotSupportedResponse('messages');
+      }
+    }
+  }
+  return null;
+}
 
+function detectToolsFeatureParam(
+  rawBody: Record<string, unknown>,
+): 'tools' | 'tool_choice' | 'messages' | null {
+  if (Array.isArray(rawBody.tools) && rawBody.tools.length > 0) {
+    return 'tools';
+  }
+  if (rawBody.tool_choice !== undefined) {
+    return 'tool_choice';
+  }
   if (Array.isArray(rawBody.messages)) {
     for (const msg of rawBody.messages) {
       if (!isRecord(msg)) {
@@ -105,26 +132,11 @@ function checkToolsRejection(rawBody: Record<string, unknown>): Response | null 
       }
       const role = typeof msg.role === 'string' ? msg.role : '';
       const hasToolCalls = Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0;
-      const hasFunctionCall = msg.function_call !== undefined && msg.function_call !== null;
-      if (role === 'tool' || role === 'function' || hasToolCalls || hasFunctionCall) {
-        return new Response(
-          JSON.stringify(
-            openAIError(
-              'CLI Bridge only supports text chat completions and does not support tool messages or tool_calls history.',
-              'invalid_request_error',
-              'tools_not_supported',
-              'messages',
-            ),
-          ),
-          {
-            status: 400,
-            headers: { 'Content-Type': 'application/json; charset=utf-8' },
-          },
-        );
+      if (role === 'tool' || hasToolCalls) {
+        return 'messages';
       }
     }
   }
-
   return null;
 }
 
@@ -332,6 +344,7 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
   });
 
   app.post('/v1/chat/completions', async (c) => {
+    const requestStartedAtMs = Date.now();
     let rawJson: unknown;
     try {
       rawJson = await c.req.json();
@@ -349,14 +362,19 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       );
     }
 
-    const toolsRejection = checkToolsRejection(rawJson);
-    if (toolsRejection) {
-      return toolsRejection;
+    const legacyFunctionsRejection = checkLegacyFunctionsRejection(rawJson);
+    if (legacyFunctionsRejection) {
+      return legacyFunctionsRejection;
     }
 
     const multimodalRejection = checkMultimodalRejection(rawJson);
     if (multimodalRejection) {
       return multimodalRejection;
+    }
+
+    const toolsFeatureParam = detectToolsFeatureParam(rawJson);
+    if (toolsFeatureParam !== null && !config.toolCalling.enabled) {
+      return toolsNotSupportedResponse(toolsFeatureParam);
     }
 
     const parsedBody = chatCompletionRequestSchema.safeParse(rawJson);
@@ -387,6 +405,10 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       throw error;
     }
 
+    if (toolsFeatureParam !== null && !config.toolCalling.perDriver[target.driverId]) {
+      return toolsNotSupportedResponse(toolsFeatureParam);
+    }
+
     let selection: ReturnType<AccountPool['selectCandidates']>;
     try {
       selection = accountPool.selectCandidates(target.driverId, target.accountLabel);
@@ -403,11 +425,58 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
     const candidates: Array<CliAccount | null> =
       selection.mode === 'system-default' ? [null] : selection.accounts;
 
-    const promptMessages: PromptMessage[] = parsedBody.data.messages.map((msg) => ({
-      role: msg.role === 'tool' ? 'user' : msg.role,
-      content: extractTextContent(msg.content),
-    }));
-    const { prompt, promptChars } = formatPromptForStdin(promptMessages);
+    let prompt: string;
+    let promptChars: number;
+    let serializedTools: SerializedToolPrompt | null = null;
+    const parallelToolCalls = parsedBody.data.parallel_tool_calls ?? true;
+
+    if (toolsFeatureParam !== null) {
+      try {
+        serializedTools = serializeToolPrompt({
+          messages: parsedBody.data.messages,
+          tools: parsedBody.data.tools,
+          toolChoice: parsedBody.data.tool_choice,
+          parallelToolCalls,
+          tagName: config.toolCalling.tagName,
+          maxToolSchemaBytes: config.toolCalling.maxToolSchemaBytes,
+          hardMaxToolSchemaBytes: config.toolCalling.hardMaxToolSchemaBytes,
+          maxToolDescriptionChars: config.toolCalling.maxToolDescriptionChars,
+        });
+      } catch (error) {
+        if (error instanceof ToolSerializationError) {
+          return c.json(
+            openAIError(error.message, error.type, error.code, error.param),
+            error.status,
+          );
+        }
+        throw error;
+      }
+      prompt = serializedTools.prompt;
+      promptChars = serializedTools.promptChars;
+    } else {
+      const promptMessages: PromptMessage[] = parsedBody.data.messages.map((msg) => ({
+        role: msg.role === 'tool' ? 'user' : msg.role,
+        content: extractTextContent(msg.content),
+      }));
+      const formatted = formatPromptForStdin(promptMessages);
+      prompt = formatted.prompt;
+      promptChars = formatted.promptChars;
+    }
+
+    const toolCallingActive = serializedTools?.toolCallingActive === true;
+    const effectiveToolChoice = serializedTools?.effectiveToolChoice ?? 'none';
+    const allowedToolNames = serializedTools?.allowedToolNames ?? [];
+    const forcedToolName = serializedTools?.forcedToolName;
+    const toolsCount = serializedTools?.toolsCount ?? 0;
+
+    const toolParserOptions: ToolCallParserOptions = {
+      tagName: config.toolCalling.tagName,
+      allowedToolNames,
+      forcedToolName,
+      toolChoice: effectiveToolChoice,
+      parallelToolCalls,
+      maxSingleToolCallBytes: config.toolCalling.maxSingleToolCallBytes,
+    };
 
     const requestId = randomUUID();
     const completionId = `chatcmpl-cli-${requestId}`;
@@ -456,6 +525,202 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       c.header('X-Cli-Bridge-Rotations', String(rotations));
     };
 
+    const logNativeToolSuppressed = (account: CliAccount | null, eventKind: string): void => {
+      logger.warn('native_tool_attempt_suppressed', {
+        requestId,
+        driver: target.driverId,
+        accountLabel: account?.label ?? 'system-default',
+        eventKind,
+      });
+    };
+
+    const spawnDriverRun = async (
+      account: CliAccount | null,
+      promptText: string,
+    ): Promise<{ proc: CliProcessHandle; ndjsonParser: NdjsonStreamParser }> => {
+      const profileEnv = account ? buildProfileEnv(target.driverId, account.profileDir) : undefined;
+      const driverRunOptions = {
+        model: target.upstreamModel,
+        timeoutMs: target.driverConfig.timeoutMs,
+        requestId,
+        signal: abortHandle.controller.signal,
+        config: target.driverConfig,
+        prompt: promptText,
+        envOverrides: profileEnv,
+      };
+      const args = target.driver.buildArgs(driverRunOptions);
+      const driverEnv = target.driver.buildEnv?.(driverRunOptions);
+      const tempFiles = target.driver.buildTempFiles?.(driverRunOptions);
+      const envOverrides =
+        driverEnv || profileEnv ? { ...(driverEnv ?? {}), ...(profileEnv ?? {}) } : undefined;
+
+      registry.incrementActive(target.driverId);
+      activeIncremented = true;
+
+      try {
+        const proc = await runCliProcess({
+          binaryPath: target.binaryPath,
+          args,
+          prompt: promptText,
+          requestId,
+          timeoutMs: target.driverConfig.timeoutMs,
+          signal: abortHandle.controller.signal,
+          envOverrides,
+          baseEnv,
+          extraSecrets: apiKey ? [apiKey] : [],
+          tempRootDir: options.tempRootDir,
+          tempFiles,
+        });
+        const ndjsonParser = new NdjsonStreamParser(target.driver, target.driverConfig.outputMode);
+        return { proc, ndjsonParser };
+      } catch (error) {
+        decrementActiveIfNeeded();
+        throw error;
+      }
+    };
+
+    const collectNonStreamRun = async (account: CliAccount | null, promptText: string) => {
+      const { proc, ndjsonParser } = await spawnDriverRun(account, promptText);
+      const textParts: string[] = [];
+      const reasoningParts: string[] = [];
+      let streamError: string | undefined;
+
+      for await (const chunk of proc.stdout) {
+        for (const event of ndjsonParser.push(chunk)) {
+          if (event.type === 'text_delta') {
+            textParts.push(event.text);
+          } else if (event.type === 'reasoning_delta') {
+            reasoningParts.push(event.text);
+          } else if (event.type === 'native_tool_suppressed') {
+            logNativeToolSuppressed(account, event.eventKind);
+          } else if (event.type === 'error') {
+            streamError = event.message;
+          }
+        }
+      }
+      for (const event of ndjsonParser.flush()) {
+        if (event.type === 'text_delta') {
+          textParts.push(event.text);
+        } else if (event.type === 'reasoning_delta') {
+          reasoningParts.push(event.text);
+        } else if (event.type === 'native_tool_suppressed') {
+          logNativeToolSuppressed(account, event.eventKind);
+        } else if (event.type === 'error') {
+          streamError = event.message;
+        }
+      }
+
+      const result = await proc.done;
+      decrementActiveIfNeeded();
+      return {
+        rawOutput: textParts.join(''),
+        reasoningText: reasoningParts.join(''),
+        streamError,
+        result,
+        state: ndjsonParser.getState(),
+      };
+    };
+
+    const drainToolStreamUntilFirstByte = async (
+      account: CliAccount | null,
+      proc: CliProcessHandle,
+      ndjsonParser: NdjsonStreamParser,
+      toolParser: ToolCallStreamParser,
+    ) => {
+      const stdoutIterator = proc.stdout[Symbol.asyncIterator]();
+      const outboundQueue: OutboundToolStreamEvent[] = [];
+      let bufferedReasoning = '';
+      let bufferedReasoningBytes = 0;
+      let rawText = '';
+      let preFirstByteError: string | undefined;
+      let stdoutExhausted = false;
+
+      const flushBufferedReasoningToOutbound = (): void => {
+        if (bufferedReasoning.length > 0) {
+          outboundQueue.push({ type: 'reasoning_delta', text: bufferedReasoning });
+          bufferedReasoning = '';
+          bufferedReasoningBytes = 0;
+        }
+      };
+
+      const handleNdjsonEvent = (event: BridgeStreamEvent): void => {
+        if (event.type === 'error') {
+          preFirstByteError = event.message;
+          return;
+        }
+        if (event.type === 'native_tool_suppressed') {
+          logNativeToolSuppressed(account, event.eventKind);
+          return;
+        }
+        if (event.type === 'reasoning_delta') {
+          if (toolParser.isBufferingForRequired()) {
+            const nextBytes = bufferedReasoningBytes + Buffer.byteLength(event.text, 'utf8');
+            if (nextBytes <= REQUIRED_REASONING_BUFFER_MAX_BYTES) {
+              bufferedReasoning += event.text;
+              bufferedReasoningBytes = nextBytes;
+            } else {
+              flushBufferedReasoningToOutbound();
+              outboundQueue.push({ type: 'reasoning_delta', text: event.text });
+            }
+          } else {
+            outboundQueue.push({ type: 'reasoning_delta', text: event.text });
+          }
+          return;
+        }
+        if (event.type === 'text_delta') {
+          rawText += event.text;
+          for (const tpEvent of toolParser.push(event.text)) {
+            if (tpEvent.type === 'text_delta') {
+              flushBufferedReasoningToOutbound();
+              outboundQueue.push({ type: 'text_delta', text: tpEvent.text });
+            } else if (tpEvent.type === 'tool_call') {
+              flushBufferedReasoningToOutbound();
+              outboundQueue.push({ type: 'tool_call', toolCall: tpEvent.toolCall });
+            }
+          }
+        }
+      };
+
+      while (outboundQueue.length === 0 && !preFirstByteError && !stdoutExhausted) {
+        const next = await stdoutIterator.next();
+        if (next.done) {
+          stdoutExhausted = true;
+          for (const event of ndjsonParser.flush()) {
+            handleNdjsonEvent(event);
+            if (preFirstByteError) {
+              break;
+            }
+          }
+          if (!preFirstByteError) {
+            for (const tpEvent of toolParser.flush()) {
+              if (tpEvent.type === 'text_delta') {
+                flushBufferedReasoningToOutbound();
+                outboundQueue.push({ type: 'text_delta', text: tpEvent.text });
+              } else if (tpEvent.type === 'tool_call') {
+                flushBufferedReasoningToOutbound();
+                outboundQueue.push({ type: 'tool_call', toolCall: tpEvent.toolCall });
+              }
+            }
+          }
+          break;
+        }
+        for (const event of ndjsonParser.push(next.value)) {
+          handleNdjsonEvent(event);
+          if (preFirstByteError) {
+            break;
+          }
+        }
+      }
+
+      return {
+        stdoutIterator,
+        outboundQueue,
+        rawText,
+        preFirstByteError,
+        stdoutExhausted,
+      };
+    };
+
     let rotations = 0;
     let sawRateLimit = false;
     let lastFailure: {
@@ -478,86 +743,29 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
           ensureProfileDirectories(target.driverId, account.profileDir);
         }
 
-        const profileEnv = account
-          ? buildProfileEnv(target.driverId, account.profileDir)
-          : undefined;
-        const driverRunOptions = {
-          model: target.upstreamModel,
-          timeoutMs: target.driverConfig.timeoutMs,
-          requestId,
-          signal: abortHandle.controller.signal,
-          config: target.driverConfig,
-          prompt,
-          envOverrides: profileEnv,
-        };
-        const args = target.driver.buildArgs(driverRunOptions);
-        const driverEnv = target.driver.buildEnv?.(driverRunOptions);
-        const envOverrides =
-          driverEnv || profileEnv ? { ...(driverEnv ?? {}), ...(profileEnv ?? {}) } : undefined;
-
-        registry.incrementActive(target.driverId);
-        activeIncremented = true;
-
-        const proc = await runCliProcess({
-          binaryPath: target.binaryPath,
-          args,
-          prompt,
-          requestId,
-          timeoutMs: target.driverConfig.timeoutMs,
-          signal: abortHandle.controller.signal,
-          envOverrides,
-          baseEnv,
-          extraSecrets: apiKey ? [apiKey] : [],
-          tempRootDir: options.tempRootDir,
-        });
-
-        const parser = new NdjsonStreamParser(target.driver, target.driverConfig.outputMode);
-
         if (!parsedBody.data.stream) {
-          const textParts: string[] = [];
-          const reasoningParts: string[] = [];
-          let streamError: string | undefined;
+          const run1 = await collectNonStreamRun(account, prompt);
 
-          for await (const chunk of proc.stdout) {
-            for (const event of parser.push(chunk)) {
-              if (event.type === 'text_delta') {
-                textParts.push(event.text);
-              } else if (event.type === 'reasoning_delta') {
-                reasoningParts.push(event.text);
-              } else if (event.type === 'error') {
-                streamError = event.message;
-              }
-            }
-          }
-          for (const event of parser.flush()) {
-            if (event.type === 'text_delta') {
-              textParts.push(event.text);
-            } else if (event.type === 'reasoning_delta') {
-              reasoningParts.push(event.text);
-            } else if (event.type === 'error') {
-              streamError = event.message;
-            }
-          }
-
-          const result = await proc.done;
-          decrementActiveIfNeeded();
-
-          if (result.abortReason === 'client') {
+          if (run1.result.abortReason === 'client') {
             cleanupResources();
             return new Response(null, { status: 499 });
           }
 
-          if (result.abortReason === 'timeout' || result.exitCode !== 0 || streamError) {
-            const rawErrText = combineErrorText(streamError, result.stderr);
+          if (
+            run1.result.abortReason === 'timeout' ||
+            run1.result.exitCode !== 0 ||
+            run1.streamError
+          ) {
+            const rawErrText = combineErrorText(run1.streamError, run1.result.stderr);
             const kind: CliFailureKind = classifyCliError(
               rawErrText,
-              result.exitCode,
-              result.abortReason,
+              run1.result.exitCode,
+              run1.result.abortReason,
             );
             const failure = classifyProcessFailure(
               rawErrText,
-              result.exitCode,
-              result.abortReason,
+              run1.result.exitCode,
+              run1.result.abortReason,
               target.driverId,
               apiKey,
             );
@@ -583,11 +791,12 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
             logger.warn('cli_request_failed', {
               requestId,
               driver: target.driverId,
-              account: account?.label ?? 'system-default',
+              accountLabel: account?.label ?? 'system-default',
               kind,
               status: lastFailure.status,
-              exitCode: result.exitCode,
-              abortReason: result.abortReason,
+              exitCode: run1.result.exitCode,
+              abortReason: run1.result.abortReason,
+              latencyMs: Date.now() - requestStartedAtMs,
             });
 
             if (
@@ -601,37 +810,310 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
             break;
           }
 
+          if (!toolCallingActive) {
+            if (account) {
+              accountPool.recordSuccess(account.id);
+            }
+            cleanupResources();
+
+            const hasReportedUsage = run1.state.inputTokens > 0 || run1.state.outputTokens > 0;
+            const usage = hasReportedUsage
+              ? { promptTokens: run1.state.inputTokens, completionTokens: run1.state.outputTokens }
+              : estimateHeuristicUsage(
+                  promptChars,
+                  run1.rawOutput.length + run1.reasoningText.length,
+                );
+
+            const message: Record<string, unknown> = {
+              role: 'assistant',
+              content: run1.rawOutput,
+            };
+            if (run1.reasoningText.length > 0) {
+              message.reasoning_content = run1.reasoningText;
+            }
+
+            setBridgeHeaders(account, rotations);
+            logger.info('cli_request_completed', {
+              requestId,
+              driver: target.driverId,
+              accountLabel: account?.label ?? 'system-default',
+              rotations,
+              model: target.responseModel,
+              stream: false,
+              promptTokens: usage.promptTokens,
+              completionTokens: usage.completionTokens,
+              toolsCount,
+              latencyMs: Date.now() - requestStartedAtMs,
+            });
+
+            return c.json(
+              {
+                id: completionId,
+                object: 'chat.completion',
+                created,
+                model: target.responseModel,
+                choices: [
+                  {
+                    index: 0,
+                    message,
+                    finish_reason: 'stop',
+                  },
+                ],
+                usage: {
+                  prompt_tokens: usage.promptTokens,
+                  completion_tokens: usage.completionTokens,
+                  total_tokens: usage.promptTokens + usage.completionTokens,
+                },
+              },
+              200,
+            );
+          }
+
+          // Tool-calling active non-stream path with optional 1-turn repair
+          let finalParsed = parseToolCallsFromText(run1.rawOutput, toolParserOptions);
+          let finalRawOutput = run1.rawOutput;
+          let finalReasoningText = run1.reasoningText;
+          let repairAttempted = false;
+          let totalPromptTokens = run1.state.inputTokens;
+          let totalCompletionTokens = run1.state.outputTokens;
+          let totalPromptChars = promptChars;
+          let totalOutputChars = run1.rawOutput.length + run1.reasoningText.length;
+
+          const needsRepair =
+            finalParsed.toolCalls.length === 0 &&
+            (effectiveToolChoice === 'required' ||
+              effectiveToolChoice === 'forced' ||
+              finalParsed.parseErrors.length > 0);
+
+          if (needsRepair && config.toolCalling.maxRepairAttempts >= 1) {
+            if (abortHandle.controller.signal.aborted) {
+              cleanupResources();
+              return new Response(null, { status: 499 });
+            }
+            repairAttempted = true;
+            const repairPrompt = buildToolRepairPrompt({
+              originalPrompt: prompt,
+              previousOutput: run1.rawOutput,
+              errors: finalParsed.parseErrors,
+              allowedToolNames,
+              forcedToolName,
+              effectiveToolChoice: effectiveToolChoice === 'none' ? 'auto' : effectiveToolChoice,
+              parallelToolCalls,
+              tagName: config.toolCalling.tagName,
+            });
+            totalPromptChars += repairPrompt.promptChars;
+
+            const repairRun = await collectNonStreamRun(account, repairPrompt.prompt);
+
+            if (repairRun.result.abortReason === 'client') {
+              cleanupResources();
+              return new Response(null, { status: 499 });
+            }
+
+            if (
+              repairRun.result.abortReason === 'timeout' ||
+              repairRun.result.exitCode !== 0 ||
+              repairRun.streamError
+            ) {
+              const rawErrText = combineErrorText(repairRun.streamError, repairRun.result.stderr);
+              const failure = classifyProcessFailure(
+                rawErrText,
+                repairRun.result.exitCode,
+                repairRun.result.abortReason,
+                target.driverId,
+                apiKey,
+              );
+              logger.warn('cli_repair_failed', {
+                requestId,
+                driver: target.driverId,
+                accountLabel: account?.label ?? 'system-default',
+                status: failure.status,
+                exitCode: repairRun.result.exitCode,
+                abortReason: repairRun.result.abortReason,
+                repairAttempted: true,
+                latencyMs: Date.now() - requestStartedAtMs,
+              });
+              cleanupResources();
+              setBridgeHeaders(account, rotations);
+              if (failure.retryAfter) {
+                c.header('Retry-After', failure.retryAfter);
+              }
+              return c.json(
+                openAIError(failure.message, failure.type, failure.code),
+                failure.status,
+              );
+            }
+
+            totalPromptTokens += repairRun.state.inputTokens;
+            totalCompletionTokens += repairRun.state.outputTokens;
+            totalOutputChars += repairRun.rawOutput.length + repairRun.reasoningText.length;
+            finalRawOutput = repairRun.rawOutput;
+            finalReasoningText = repairRun.reasoningText;
+            finalParsed = parseToolCallsFromText(repairRun.rawOutput, toolParserOptions);
+          }
+
+          if (finalParsed.toolCalls.length === 0) {
+            if (effectiveToolChoice === 'required' || effectiveToolChoice === 'forced') {
+              logger.warn('tool_call_parse_failed', {
+                requestId,
+                driver: target.driverId,
+                accountLabel: account?.label ?? 'system-default',
+                toolsCount,
+                parsedToolCallsCount: 0,
+                toolChoice: effectiveToolChoice,
+                errorCodes: finalParsed.parseErrors.map((err) => err.code),
+                repairAttempted,
+                latencyMs: Date.now() - requestStartedAtMs,
+              });
+              cleanupResources();
+              setBridgeHeaders(account, rotations);
+              return c.json(
+                openAIError(
+                  finalParsed.parseErrors[0]?.message ??
+                    'CLI model did not emit a valid tool call while tool_choice required one.',
+                  'api_error',
+                  'tool_choice_not_satisfied',
+                ),
+                502,
+              );
+            }
+
+            if (finalParsed.parseErrors.length > 0) {
+              logger.warn('tool_call_parse_failed', {
+                requestId,
+                driver: target.driverId,
+                accountLabel: account?.label ?? 'system-default',
+                toolsCount,
+                parsedToolCallsCount: 0,
+                toolChoice: effectiveToolChoice,
+                errorCodes: finalParsed.parseErrors.map((err) => err.code),
+                repairAttempted,
+                latencyMs: Date.now() - requestStartedAtMs,
+              });
+            }
+
+            if (account) {
+              accountPool.recordSuccess(account.id);
+            }
+            cleanupResources();
+
+            // Safe auto-mode fallback: never swallow the message when 0 valid tool calls & 0 parsed text.
+            const fallbackContent =
+              finalParsed.text.length > 0
+                ? finalParsed.text
+                : finalRawOutput.length > 0
+                  ? finalRawOutput
+                  : run1.rawOutput;
+
+            const hasReportedUsage = totalPromptTokens > 0 || totalCompletionTokens > 0;
+            const usage = hasReportedUsage
+              ? { promptTokens: totalPromptTokens, completionTokens: totalCompletionTokens }
+              : estimateHeuristicUsage(totalPromptChars, totalOutputChars);
+
+            const message: Record<string, unknown> = {
+              role: 'assistant',
+              content: fallbackContent,
+            };
+            if (finalReasoningText.length > 0) {
+              message.reasoning_content = finalReasoningText;
+            }
+
+            setBridgeHeaders(account, rotations);
+            logger.info('cli_request_completed', {
+              requestId,
+              driver: target.driverId,
+              accountLabel: account?.label ?? 'system-default',
+              rotations,
+              model: target.responseModel,
+              stream: false,
+              promptTokens: usage.promptTokens,
+              completionTokens: usage.completionTokens,
+              toolsCount,
+              parsedToolCallsCount: 0,
+              toolNames: [],
+              repairAttempted,
+              latencyMs: Date.now() - requestStartedAtMs,
+            });
+
+            return c.json(
+              {
+                id: completionId,
+                object: 'chat.completion',
+                created,
+                model: target.responseModel,
+                choices: [
+                  {
+                    index: 0,
+                    message,
+                    finish_reason: 'stop',
+                  },
+                ],
+                usage: {
+                  prompt_tokens: usage.promptTokens,
+                  completion_tokens: usage.completionTokens,
+                  total_tokens: usage.promptTokens + usage.completionTokens,
+                },
+              },
+              200,
+            );
+          }
+
+          if (finalParsed.parseErrors.length > 0) {
+            logger.warn('tool_call_parse_failed', {
+              requestId,
+              driver: target.driverId,
+              accountLabel: account?.label ?? 'system-default',
+              toolsCount,
+              parsedToolCallsCount: finalParsed.toolCalls.length,
+              toolChoice: effectiveToolChoice,
+              errorCodes: finalParsed.parseErrors.map((err) => err.code),
+              repairAttempted,
+              latencyMs: Date.now() - requestStartedAtMs,
+            });
+          }
+
           if (account) {
             accountPool.recordSuccess(account.id);
           }
           cleanupResources();
 
-          const outputText = textParts.join('');
-          const reasoningText = reasoningParts.join('');
-          const state = parser.getState();
-          const hasReportedUsage = state.inputTokens > 0 || state.outputTokens > 0;
+          const hasReportedUsage = totalPromptTokens > 0 || totalCompletionTokens > 0;
           const usage = hasReportedUsage
-            ? { promptTokens: state.inputTokens, completionTokens: state.outputTokens }
-            : estimateHeuristicUsage(promptChars, outputText.length + reasoningText.length);
+            ? { promptTokens: totalPromptTokens, completionTokens: totalCompletionTokens }
+            : estimateHeuristicUsage(totalPromptChars, totalOutputChars);
 
+          const toolNames = finalParsed.toolCalls.map((tc) => tc.function.name);
           const message: Record<string, unknown> = {
             role: 'assistant',
-            content: outputText,
+            content: finalParsed.text.trim().length > 0 ? finalParsed.text : null,
+            tool_calls: finalParsed.toolCalls.map((tc) => ({
+              id: tc.id,
+              type: 'function',
+              function: {
+                name: tc.function.name,
+                arguments: tc.function.arguments,
+              },
+            })),
           };
-          if (reasoningText.length > 0) {
-            message.reasoning_content = reasoningText;
+          if (finalReasoningText.length > 0) {
+            message.reasoning_content = finalReasoningText;
           }
 
           setBridgeHeaders(account, rotations);
           logger.info('cli_request_completed', {
             requestId,
             driver: target.driverId,
-            account: account?.label ?? 'system-default',
+            accountLabel: account?.label ?? 'system-default',
             rotations,
             model: target.responseModel,
             stream: false,
             promptTokens: usage.promptTokens,
             completionTokens: usage.completionTokens,
+            toolsCount,
+            parsedToolCallsCount: finalParsed.toolCalls.length,
+            toolNames,
+            repairAttempted,
+            latencyMs: Date.now() - requestStartedAtMs,
           });
 
           return c.json(
@@ -644,7 +1126,7 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                 {
                   index: 0,
                   message,
-                  finish_reason: 'stop',
+                  finish_reason: 'tool_calls',
                 },
               ],
               usage: {
@@ -657,62 +1139,368 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
           );
         }
 
-        // Streaming mode: buffer ONLY until the first meaningful event (or EOF)
-        // so pre-first-byte errors can rotate accounts or return HTTP 429/502/503/504.
-        const stdoutIterator = proc.stdout[Symbol.asyncIterator]();
-        const pendingEvents: BridgeStreamEvent[] = [];
-        let stdoutExhausted = false;
-        let firstEvent: BridgeStreamEvent | undefined;
-        let preFirstByteError: string | undefined;
-        let outputChars = 0;
+        // Streaming mode: plain text / tool_choice="none" path
+        if (!toolCallingActive) {
+          const { proc, ndjsonParser } = await spawnDriverRun(account, prompt);
+          const stdoutIterator = proc.stdout[Symbol.asyncIterator]();
+          const pendingEvents: BridgeStreamEvent[] = [];
+          let stdoutExhausted = false;
+          let firstEvent: BridgeStreamEvent | undefined;
+          let preFirstByteError: string | undefined;
+          let outputChars = 0;
 
-        while (!firstEvent && !preFirstByteError) {
-          while (pendingEvents.length > 0) {
-            const event = pendingEvents.shift();
-            if (!event) {
-              continue;
+          while (!firstEvent && !preFirstByteError) {
+            while (pendingEvents.length > 0) {
+              const event = pendingEvents.shift();
+              if (!event) {
+                continue;
+              }
+              if (event.type === 'native_tool_suppressed') {
+                logNativeToolSuppressed(account, event.eventKind);
+                continue;
+              }
+              if (event.type === 'text_delta' || event.type === 'reasoning_delta') {
+                firstEvent = event;
+                break;
+              }
+              if (event.type === 'error') {
+                preFirstByteError = event.message;
+                break;
+              }
             }
-            if (event.type === 'text_delta' || event.type === 'reasoning_delta') {
-              firstEvent = event;
+            if (firstEvent || preFirstByteError || stdoutExhausted) {
               break;
             }
-            if (event.type === 'error') {
-              preFirstByteError = event.message;
+            const next = await stdoutIterator.next();
+            if (next.done) {
+              stdoutExhausted = true;
+              pendingEvents.push(...ndjsonParser.flush());
+            } else {
+              pendingEvents.push(...ndjsonParser.push(next.value));
+            }
+          }
+
+          if (!firstEvent) {
+            const result = await proc.done;
+            decrementActiveIfNeeded();
+
+            if (result.abortReason === 'client') {
+              cleanupResources();
+              return new Response(null, { status: 499 });
+            }
+
+            if (result.abortReason === 'timeout' || result.exitCode !== 0 || preFirstByteError) {
+              const rawErrText = combineErrorText(preFirstByteError, result.stderr);
+              const kind: CliFailureKind = classifyCliError(
+                rawErrText,
+                result.exitCode,
+                result.abortReason,
+              );
+              const failure = classifyProcessFailure(
+                rawErrText,
+                result.exitCode,
+                result.abortReason,
+                target.driverId,
+                apiKey,
+              );
+              lastFailure =
+                selection.mode === 'pinned' && kind === 'auth_expired'
+                  ? {
+                      status: 503,
+                      type: 'api_error',
+                      code: 'account_auth_expired',
+                      message: failure.message,
+                    }
+                  : failure;
+
+              if (kind === 'rate_limit') {
+                sawRateLimit = true;
+                if (account) {
+                  accountPool.recordRateLimit(account.id);
+                }
+              } else if (kind === 'auth_expired' && account) {
+                accountPool.recordAuthExpired(account.id);
+              }
+
+              logger.warn('cli_stream_pre_first_byte_failed', {
+                requestId,
+                driver: target.driverId,
+                accountLabel: account?.label ?? 'system-default',
+                kind,
+                status: lastFailure.status,
+                exitCode: result.exitCode,
+                abortReason: result.abortReason,
+                latencyMs: Date.now() - requestStartedAtMs,
+              });
+
+              if (
+                selection.mode === 'pool' &&
+                (kind === 'rate_limit' || kind === 'auth_expired') &&
+                attemptIdx < candidates.length - 1
+              ) {
+                rotations += 1;
+                continue;
+              }
               break;
             }
           }
-          if (firstEvent || preFirstByteError || stdoutExhausted) {
-            break;
-          }
-          const next = await stdoutIterator.next();
-          if (next.done) {
-            stdoutExhausted = true;
-            pendingEvents.push(...parser.flush());
-          } else {
-            pendingEvents.push(...parser.push(next.value));
-          }
+
+          let cancelled = false;
+          const sseBody = new ReadableStream<Uint8Array>({
+            async start(streamController) {
+              let emittedRole = false;
+              let streamError: string | undefined;
+
+              const enqueueSafe = (bytes: Uint8Array): void => {
+                if (cancelled) {
+                  return;
+                }
+                try {
+                  streamController.enqueue(bytes);
+                } catch {
+                  cancelled = true;
+                }
+              };
+
+              const emitDelta = (event: BridgeStreamEvent): void => {
+                if (event.type === 'native_tool_suppressed') {
+                  logNativeToolSuppressed(account, event.eventKind);
+                } else if (event.type === 'text_delta') {
+                  outputChars += event.text.length;
+                  const delta: Record<string, unknown> = { content: event.text };
+                  if (!emittedRole) {
+                    emittedRole = true;
+                    delta.role = 'assistant';
+                  }
+                  enqueueSafe(
+                    formatSseData({
+                      id: completionId,
+                      object: 'chat.completion.chunk',
+                      created,
+                      model: target.responseModel,
+                      choices: [{ index: 0, delta, finish_reason: null }],
+                    }),
+                  );
+                } else if (event.type === 'reasoning_delta') {
+                  outputChars += event.text.length;
+                  const delta: Record<string, unknown> = { reasoning_content: event.text };
+                  if (!emittedRole) {
+                    emittedRole = true;
+                    delta.role = 'assistant';
+                  }
+                  enqueueSafe(
+                    formatSseData({
+                      id: completionId,
+                      object: 'chat.completion.chunk',
+                      created,
+                      model: target.responseModel,
+                      choices: [{ index: 0, delta, finish_reason: null }],
+                    }),
+                  );
+                } else if (event.type === 'error') {
+                  streamError = event.message;
+                }
+              };
+
+              try {
+                if (firstEvent) {
+                  emitDelta(firstEvent);
+                }
+                while (pendingEvents.length > 0 && !cancelled && !streamError) {
+                  const event = pendingEvents.shift();
+                  if (event) {
+                    emitDelta(event);
+                  }
+                }
+
+                while (!stdoutExhausted && !cancelled && !streamError) {
+                  const next = await stdoutIterator.next();
+                  if (next.done) {
+                    stdoutExhausted = true;
+                    for (const event of ndjsonParser.flush()) {
+                      emitDelta(event);
+                      if (streamError) {
+                        break;
+                      }
+                    }
+                    break;
+                  }
+                  for (const event of ndjsonParser.push(next.value)) {
+                    emitDelta(event);
+                    if (streamError) {
+                      break;
+                    }
+                  }
+                }
+
+                const result = await proc.done;
+                if (cancelled || result.abortReason === 'client') {
+                  return;
+                }
+
+                if (result.abortReason === 'timeout' || result.exitCode !== 0 || streamError) {
+                  const failure = classifyProcessFailure(
+                    combineErrorText(streamError, result.stderr),
+                    result.exitCode,
+                    result.abortReason,
+                    target.driverId,
+                    apiKey,
+                  );
+                  enqueueSafe(
+                    formatSseData(openAIError(failure.message, failure.type, failure.code)),
+                  );
+                  enqueueSafe(SSE_DONE_BYTES);
+                  return;
+                }
+
+                if (account) {
+                  accountPool.recordSuccess(account.id);
+                }
+
+                if (!emittedRole) {
+                  enqueueSafe(
+                    formatSseData({
+                      id: completionId,
+                      object: 'chat.completion.chunk',
+                      created,
+                      model: target.responseModel,
+                      choices: [
+                        {
+                          index: 0,
+                          delta: { role: 'assistant', content: '' },
+                          finish_reason: null,
+                        },
+                      ],
+                    }),
+                  );
+                }
+
+                enqueueSafe(
+                  formatSseData({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created,
+                    model: target.responseModel,
+                    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                  }),
+                );
+
+                const state = ndjsonParser.getState();
+                const hasReportedUsage = state.inputTokens > 0 || state.outputTokens > 0;
+                const usage = hasReportedUsage
+                  ? { promptTokens: state.inputTokens, completionTokens: state.outputTokens }
+                  : estimateHeuristicUsage(promptChars, outputChars);
+
+                if (includeUsage) {
+                  enqueueSafe(
+                    formatSseData({
+                      id: completionId,
+                      object: 'chat.completion.chunk',
+                      created,
+                      model: target.responseModel,
+                      choices: [],
+                      usage: {
+                        prompt_tokens: usage.promptTokens,
+                        completion_tokens: usage.completionTokens,
+                        total_tokens: usage.promptTokens + usage.completionTokens,
+                      },
+                    }),
+                  );
+                }
+
+                enqueueSafe(SSE_DONE_BYTES);
+                logger.info('cli_request_completed', {
+                  requestId,
+                  driver: target.driverId,
+                  accountLabel: account?.label ?? 'system-default',
+                  rotations,
+                  model: target.responseModel,
+                  stream: true,
+                  promptTokens: usage.promptTokens,
+                  completionTokens: usage.completionTokens,
+                  toolsCount,
+                  latencyMs: Date.now() - requestStartedAtMs,
+                });
+              } finally {
+                cleanupResources();
+                if (!cancelled) {
+                  try {
+                    streamController.close();
+                  } catch {
+                    // Stream already closed or cancelled.
+                  }
+                }
+              }
+            },
+            cancel() {
+              cancelled = true;
+              abortHandle.controller.abort();
+            },
+          });
+
+          return new Response(sseBody, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/event-stream; charset=utf-8',
+              'Cache-Control': 'no-cache',
+              Connection: 'keep-alive',
+              'X-Accel-Buffering': 'no',
+              'X-Request-Id': requestId,
+              'X-Cli-Bridge-Driver': target.driverId,
+              'X-Cli-Bridge-Account': account ? account.label : 'system-default',
+              'X-Cli-Bridge-Rotations': String(rotations),
+            },
+          });
         }
 
-        if (!firstEvent) {
-          const result = await proc.done;
+        // Streaming mode: tool-calling active (state-machine parser + BUFFERED_FOR_REQUIRED + 1-turn pre-first-byte repair)
+        const primaryRun = await spawnDriverRun(account, prompt);
+        const primaryToolParser = new ToolCallStreamParser(toolParserOptions);
+        const primaryDrain = await drainToolStreamUntilFirstByte(
+          account,
+          primaryRun.proc,
+          primaryRun.ndjsonParser,
+          primaryToolParser,
+        );
+
+        let activeProc = primaryRun.proc;
+        let activeNdjsonParser = primaryRun.ndjsonParser;
+        let activeToolParser = primaryToolParser;
+        let activeDrain = primaryDrain;
+        let repairAttempted = false;
+        let priorInputTokens = 0;
+        let priorOutputTokens = 0;
+        let totalPromptChars = promptChars;
+        let priorOutputChars = 0;
+        const initialRawOutput = primaryDrain.rawText;
+
+        if (activeDrain.outboundQueue.length === 0) {
+          const primaryResult = await primaryRun.proc.done;
           decrementActiveIfNeeded();
 
-          if (result.abortReason === 'client') {
+          if (primaryResult.abortReason === 'client') {
             cleanupResources();
             return new Response(null, { status: 499 });
           }
 
-          if (result.abortReason === 'timeout' || result.exitCode !== 0 || preFirstByteError) {
-            const rawErrText = combineErrorText(preFirstByteError, result.stderr);
+          if (
+            primaryResult.abortReason === 'timeout' ||
+            primaryResult.exitCode !== 0 ||
+            primaryDrain.preFirstByteError
+          ) {
+            const rawErrText = combineErrorText(
+              primaryDrain.preFirstByteError,
+              primaryResult.stderr,
+            );
             const kind: CliFailureKind = classifyCliError(
               rawErrText,
-              result.exitCode,
-              result.abortReason,
+              primaryResult.exitCode,
+              primaryResult.abortReason,
             );
             const failure = classifyProcessFailure(
               rawErrText,
-              result.exitCode,
-              result.abortReason,
+              primaryResult.exitCode,
+              primaryResult.abortReason,
               target.driverId,
               apiKey,
             );
@@ -738,11 +1526,12 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
             logger.warn('cli_stream_pre_first_byte_failed', {
               requestId,
               driver: target.driverId,
-              account: account?.label ?? 'system-default',
+              accountLabel: account?.label ?? 'system-default',
               kind,
               status: lastFailure.status,
-              exitCode: result.exitCode,
-              abortReason: result.abortReason,
+              exitCode: primaryResult.exitCode,
+              abortReason: primaryResult.abortReason,
+              latencyMs: Date.now() - requestStartedAtMs,
             });
 
             if (
@@ -755,13 +1544,245 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
             }
             break;
           }
+
+          // CLI succeeded (exitCode 0) before first-byte, yet produced 0 outbound events.
+          const canRepair =
+            config.toolCalling.maxRepairAttempts >= 1 &&
+            (effectiveToolChoice === 'required' ||
+              effectiveToolChoice === 'forced' ||
+              primaryToolParser.getParseErrors().length > 0);
+
+          if (canRepair) {
+            if (abortHandle.controller.signal.aborted) {
+              cleanupResources();
+              return new Response(null, { status: 499 });
+            }
+            repairAttempted = true;
+            const primaryState = primaryRun.ndjsonParser.getState();
+            priorInputTokens += primaryState.inputTokens;
+            priorOutputTokens += primaryState.outputTokens;
+            priorOutputChars += primaryDrain.rawText.length;
+
+            const repairPrompt = buildToolRepairPrompt({
+              originalPrompt: prompt,
+              previousOutput: primaryDrain.rawText,
+              errors: primaryToolParser.getParseErrors(),
+              allowedToolNames,
+              forcedToolName,
+              effectiveToolChoice: effectiveToolChoice === 'none' ? 'auto' : effectiveToolChoice,
+              parallelToolCalls,
+              tagName: config.toolCalling.tagName,
+            });
+            totalPromptChars += repairPrompt.promptChars;
+
+            const repairRun = await spawnDriverRun(account, repairPrompt.prompt);
+            const repairToolParser = new ToolCallStreamParser(toolParserOptions);
+            const repairDrain = await drainToolStreamUntilFirstByte(
+              account,
+              repairRun.proc,
+              repairRun.ndjsonParser,
+              repairToolParser,
+            );
+
+            activeProc = repairRun.proc;
+            activeNdjsonParser = repairRun.ndjsonParser;
+            activeToolParser = repairToolParser;
+            activeDrain = repairDrain;
+
+            if (repairDrain.outboundQueue.length === 0) {
+              const repairResult = await repairRun.proc.done;
+              decrementActiveIfNeeded();
+
+              if (repairResult.abortReason === 'client') {
+                cleanupResources();
+                return new Response(null, { status: 499 });
+              }
+
+              if (
+                repairResult.abortReason === 'timeout' ||
+                repairResult.exitCode !== 0 ||
+                repairDrain.preFirstByteError
+              ) {
+                const rawErrText = combineErrorText(
+                  repairDrain.preFirstByteError,
+                  repairResult.stderr,
+                );
+                const failure = classifyProcessFailure(
+                  rawErrText,
+                  repairResult.exitCode,
+                  repairResult.abortReason,
+                  target.driverId,
+                  apiKey,
+                );
+                logger.warn('cli_repair_failed', {
+                  requestId,
+                  driver: target.driverId,
+                  accountLabel: account?.label ?? 'system-default',
+                  status: failure.status,
+                  exitCode: repairResult.exitCode,
+                  abortReason: repairResult.abortReason,
+                  repairAttempted: true,
+                  latencyMs: Date.now() - requestStartedAtMs,
+                });
+                cleanupResources();
+                setBridgeHeaders(account, rotations);
+                if (failure.retryAfter) {
+                  c.header('Retry-After', failure.retryAfter);
+                }
+                return c.json(
+                  openAIError(failure.message, failure.type, failure.code),
+                  failure.status,
+                );
+              }
+            }
+          }
+
+          // Still 0 outbound events after (optional) repair -> either 502 (required/forced) or safe auto text fallback.
+          if (activeDrain.outboundQueue.length === 0) {
+            const finalErrors = activeToolParser.getParseErrors();
+            if (effectiveToolChoice === 'required' || effectiveToolChoice === 'forced') {
+              logger.warn('tool_call_parse_failed', {
+                requestId,
+                driver: target.driverId,
+                accountLabel: account?.label ?? 'system-default',
+                toolsCount,
+                parsedToolCallsCount: 0,
+                toolChoice: effectiveToolChoice,
+                errorCodes: finalErrors.map((err) => err.code),
+                repairAttempted,
+                latencyMs: Date.now() - requestStartedAtMs,
+              });
+              cleanupResources();
+              setBridgeHeaders(account, rotations);
+              return c.json(
+                openAIError(
+                  finalErrors[0]?.message ??
+                    'CLI model did not emit a valid tool call while tool_choice required one.',
+                  'api_error',
+                  'tool_choice_not_satisfied',
+                ),
+                502,
+              );
+            }
+
+            if (finalErrors.length > 0) {
+              logger.warn('tool_call_parse_failed', {
+                requestId,
+                driver: target.driverId,
+                accountLabel: account?.label ?? 'system-default',
+                toolsCount,
+                parsedToolCallsCount: 0,
+                toolChoice: effectiveToolChoice,
+                errorCodes: finalErrors.map((err) => err.code),
+                repairAttempted,
+                latencyMs: Date.now() - requestStartedAtMs,
+              });
+            }
+
+            if (account) {
+              accountPool.recordSuccess(account.id);
+            }
+
+            const fallbackText =
+              activeDrain.rawText.length > 0 ? activeDrain.rawText : initialRawOutput;
+            const finalState = activeNdjsonParser.getState();
+            const reportedInput = priorInputTokens + finalState.inputTokens;
+            const reportedOutput = priorOutputTokens + finalState.outputTokens;
+            const usage =
+              reportedInput > 0 || reportedOutput > 0
+                ? { promptTokens: reportedInput, completionTokens: reportedOutput }
+                : estimateHeuristicUsage(totalPromptChars, priorOutputChars + fallbackText.length);
+
+            cleanupResources();
+
+            const fallbackChunks: Uint8Array[] = [
+              formatSseData({
+                id: completionId,
+                object: 'chat.completion.chunk',
+                created,
+                model: target.responseModel,
+                choices: [
+                  {
+                    index: 0,
+                    delta: { role: 'assistant', content: fallbackText },
+                    finish_reason: null,
+                  },
+                ],
+              }),
+              formatSseData({
+                id: completionId,
+                object: 'chat.completion.chunk',
+                created,
+                model: target.responseModel,
+                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+              }),
+            ];
+            if (includeUsage) {
+              fallbackChunks.push(
+                formatSseData({
+                  id: completionId,
+                  object: 'chat.completion.chunk',
+                  created,
+                  model: target.responseModel,
+                  choices: [],
+                  usage: {
+                    prompt_tokens: usage.promptTokens,
+                    completion_tokens: usage.completionTokens,
+                    total_tokens: usage.promptTokens + usage.completionTokens,
+                  },
+                }),
+              );
+            }
+            fallbackChunks.push(SSE_DONE_BYTES);
+
+            logger.info('cli_request_completed', {
+              requestId,
+              driver: target.driverId,
+              accountLabel: account?.label ?? 'system-default',
+              rotations,
+              model: target.responseModel,
+              stream: true,
+              promptTokens: usage.promptTokens,
+              completionTokens: usage.completionTokens,
+              toolsCount,
+              parsedToolCallsCount: 0,
+              toolNames: [],
+              repairAttempted,
+              latencyMs: Date.now() - requestStartedAtMs,
+            });
+
+            const fallbackBody = new ReadableStream<Uint8Array>({
+              start(controller) {
+                for (const chunk of fallbackChunks) {
+                  controller.enqueue(chunk);
+                }
+                controller.close();
+              },
+            });
+
+            return new Response(fallbackBody, {
+              status: 200,
+              headers: {
+                'Content-Type': 'text/event-stream; charset=utf-8',
+                'Cache-Control': 'no-cache',
+                Connection: 'keep-alive',
+                'X-Accel-Buffering': 'no',
+                'X-Request-Id': requestId,
+                'X-Cli-Bridge-Driver': target.driverId,
+                'X-Cli-Bridge-Account': account ? account.label : 'system-default',
+                'X-Cli-Bridge-Rotations': String(rotations),
+              },
+            });
+          }
         }
 
+        // We have at least one valid outbound event ready -> start live SSE stream!
         let cancelled = false;
         const sseBody = new ReadableStream<Uint8Array>({
           async start(streamController) {
             let emittedRole = false;
             let streamError: string | undefined;
+            let outputChars = priorOutputChars;
 
             const enqueueSafe = (bytes: Uint8Array): void => {
               if (cancelled) {
@@ -774,7 +1795,7 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               }
             };
 
-            const emitDelta = (event: BridgeStreamEvent): void => {
+            const emitOutbound = (event: OutboundToolStreamEvent): void => {
               if (event.type === 'text_delta') {
                 outputChars += event.text.length;
                 const delta: Record<string, unknown> = { content: event.text };
@@ -807,43 +1828,99 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                     choices: [{ index: 0, delta, finish_reason: null }],
                   }),
                 );
-              } else if (event.type === 'error') {
+              } else if (event.type === 'tool_call') {
+                outputChars +=
+                  event.toolCall.function.name.length + event.toolCall.function.arguments.length;
+                const includeRole = !emittedRole;
+                emittedRole = true;
+                const [headerDelta, argsDelta] = formatToolCallSseDeltas(
+                  event.toolCall,
+                  includeRole,
+                );
+                enqueueSafe(
+                  formatSseData({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created,
+                    model: target.responseModel,
+                    choices: [{ index: 0, delta: headerDelta, finish_reason: null }],
+                  }),
+                );
+                enqueueSafe(
+                  formatSseData({
+                    id: completionId,
+                    object: 'chat.completion.chunk',
+                    created,
+                    model: target.responseModel,
+                    choices: [{ index: 0, delta: argsDelta, finish_reason: null }],
+                  }),
+                );
+              }
+            };
+
+            const processStreamNdjsonEvent = (event: BridgeStreamEvent): void => {
+              if (event.type === 'native_tool_suppressed') {
+                logNativeToolSuppressed(account, event.eventKind);
+                return;
+              }
+              if (event.type === 'error') {
                 streamError = event.message;
+                return;
+              }
+              if (event.type === 'reasoning_delta') {
+                emitOutbound({ type: 'reasoning_delta', text: event.text });
+                return;
+              }
+              if (event.type === 'text_delta') {
+                for (const tpEvent of activeToolParser.push(event.text)) {
+                  if (tpEvent.type === 'text_delta') {
+                    emitOutbound({ type: 'text_delta', text: tpEvent.text });
+                  } else if (tpEvent.type === 'tool_call') {
+                    emitOutbound({ type: 'tool_call', toolCall: tpEvent.toolCall });
+                  }
+                }
               }
             };
 
             try {
-              if (firstEvent) {
-                emitDelta(firstEvent);
-              }
-              while (pendingEvents.length > 0 && !cancelled && !streamError) {
-                const event = pendingEvents.shift();
+              while (activeDrain.outboundQueue.length > 0 && !cancelled && !streamError) {
+                const event = activeDrain.outboundQueue.shift();
                 if (event) {
-                  emitDelta(event);
+                  emitOutbound(event);
                 }
               }
 
-              while (!stdoutExhausted && !cancelled && !streamError) {
-                const next = await stdoutIterator.next();
+              let exhausted = activeDrain.stdoutExhausted;
+              while (!exhausted && !cancelled && !streamError) {
+                const next = await activeDrain.stdoutIterator.next();
                 if (next.done) {
-                  stdoutExhausted = true;
-                  for (const event of parser.flush()) {
-                    emitDelta(event);
+                  exhausted = true;
+                  for (const event of activeNdjsonParser.flush()) {
+                    processStreamNdjsonEvent(event);
                     if (streamError) {
                       break;
                     }
                   }
+                  if (!streamError) {
+                    for (const tpEvent of activeToolParser.flush()) {
+                      if (tpEvent.type === 'text_delta') {
+                        emitOutbound({ type: 'text_delta', text: tpEvent.text });
+                      } else if (tpEvent.type === 'tool_call') {
+                        emitOutbound({ type: 'tool_call', toolCall: tpEvent.toolCall });
+                      }
+                    }
+                  }
                   break;
                 }
-                for (const event of parser.push(next.value)) {
-                  emitDelta(event);
+                for (const event of activeNdjsonParser.push(next.value)) {
+                  processStreamNdjsonEvent(event);
                   if (streamError) {
                     break;
                   }
                 }
               }
 
-              const result = await proc.done;
+              const result = await activeProc.done;
               if (cancelled || result.abortReason === 'client') {
                 return;
               }
@@ -856,7 +1933,6 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                   target.driverId,
                   apiKey,
                 );
-                // Post-first-byte errors MUST NOT rotate accounts; emit clean SSE error and close.
                 enqueueSafe(
                   formatSseData(openAIError(failure.message, failure.type, failure.code)),
                 );
@@ -868,35 +1944,40 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
                 accountPool.recordSuccess(account.id);
               }
 
-              if (!emittedRole) {
-                enqueueSafe(
-                  formatSseData({
-                    id: completionId,
-                    object: 'chat.completion.chunk',
-                    created,
-                    model: target.responseModel,
-                    choices: [
-                      { index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null },
-                    ],
-                  }),
-                );
+              const emittedCalls = activeToolParser.getToolCalls();
+              const parseErrors = activeToolParser.getParseErrors();
+              if (parseErrors.length > 0) {
+                logger.warn('tool_call_parse_failed', {
+                  requestId,
+                  driver: target.driverId,
+                  accountLabel: account?.label ?? 'system-default',
+                  toolsCount,
+                  parsedToolCallsCount: emittedCalls.length,
+                  toolChoice: effectiveToolChoice,
+                  errorCodes: parseErrors.map((err) => err.code),
+                  repairAttempted,
+                  latencyMs: Date.now() - requestStartedAtMs,
+                });
               }
 
+              const finishReason = activeToolParser.getFinishReason();
               enqueueSafe(
                 formatSseData({
                   id: completionId,
                   object: 'chat.completion.chunk',
                   created,
                   model: target.responseModel,
-                  choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                  choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
                 }),
               );
 
-              const state = parser.getState();
-              const hasReportedUsage = state.inputTokens > 0 || state.outputTokens > 0;
+              const state = activeNdjsonParser.getState();
+              const reportedInput = priorInputTokens + state.inputTokens;
+              const reportedOutput = priorOutputTokens + state.outputTokens;
+              const hasReportedUsage = reportedInput > 0 || reportedOutput > 0;
               const usage = hasReportedUsage
-                ? { promptTokens: state.inputTokens, completionTokens: state.outputTokens }
-                : estimateHeuristicUsage(promptChars, outputChars);
+                ? { promptTokens: reportedInput, completionTokens: reportedOutput }
+                : estimateHeuristicUsage(totalPromptChars, outputChars);
 
               if (includeUsage) {
                 enqueueSafe(
@@ -919,12 +2000,17 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               logger.info('cli_request_completed', {
                 requestId,
                 driver: target.driverId,
-                account: account?.label ?? 'system-default',
+                accountLabel: account?.label ?? 'system-default',
                 rotations,
                 model: target.responseModel,
                 stream: true,
                 promptTokens: usage.promptTokens,
                 completionTokens: usage.completionTokens,
+                toolsCount,
+                parsedToolCallsCount: emittedCalls.length,
+                toolNames: emittedCalls.map((tc) => tc.function.name),
+                repairAttempted,
+                latencyMs: Date.now() - requestStartedAtMs,
               });
             } finally {
               cleanupResources();

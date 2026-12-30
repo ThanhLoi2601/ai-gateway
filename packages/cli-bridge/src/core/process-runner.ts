@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, accessSync, closeSync, openSync, readSync, statSync } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { MODEL_ID_REGEX, redactSecrets } from './types.js';
+import { type IsolatedTempFile, MODEL_ID_REGEX, redactSecrets } from './types.js';
 
-export const SAFE_CMD_ARG_REGEX = /^[a-zA-Z0-9._:@/=+-]+$/;
+export const SAFE_CMD_ARG_REGEX = /^[a-zA-Z0-9._:@/=+{}-]+$/;
 export const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_SHIM_READ_BYTES = 32 * 1024;
 const MAX_PROBE_STDOUT_BYTES = 256 * 1024;
@@ -52,6 +52,7 @@ export interface RunCliProcessOptions {
   baseEnv?: NodeJS.ProcessEnv;
   extraSecrets?: readonly string[];
   tempRootDir?: string;
+  tempFiles?: readonly IsolatedTempFile[];
 }
 
 export interface CliProcessHandle {
@@ -426,6 +427,25 @@ function sanitizeDirSegment(value: string): string {
   return cleaned.length > 0 ? cleaned : randomUUID();
 }
 
+async function writeIsolatedTempFiles(
+  isolatedCwd: string,
+  tempFiles: readonly IsolatedTempFile[] | undefined,
+): Promise<void> {
+  if (!tempFiles || tempFiles.length === 0) {
+    return;
+  }
+  const resolvedRoot = path.resolve(isolatedCwd);
+  for (const file of tempFiles) {
+    const targetPath = path.resolve(resolvedRoot, file.relativePath);
+    const rel = path.relative(resolvedRoot, targetPath);
+    if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`Invalid isolated temp file path "${file.relativePath}"`);
+    }
+    await mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+    await writeFile(targetPath, file.content, { encoding: 'utf8', mode: 0o600 });
+  }
+}
+
 export async function runCliProcess(options: RunCliProcessOptions): Promise<CliProcessHandle> {
   const prepared = prepareSpawnCommand(options.binaryPath, options.args, {
     env: options.baseEnv ?? process.env,
@@ -445,6 +465,7 @@ export async function runCliProcess(options: RunCliProcessOptions): Promise<CliP
 
   let child: ReturnType<typeof spawn>;
   try {
+    await writeIsolatedTempFiles(isolatedCwd, options.tempFiles);
     child = spawn(prepared.command, prepared.args, {
       cwd: isolatedCwd,
       env,

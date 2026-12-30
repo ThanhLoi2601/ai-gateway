@@ -88,8 +88,11 @@ describe('security, driver args & process runner', () => {
     const claudeArgs = claudeDriver.buildArgs(baseOpts);
     expect(claudeArgs).toContain('--tools');
     expect(claudeArgs).toContain('');
+    expect(claudeArgs).toContain('--strict-mcp-config');
     expect(claudeArgs).toContain('--permission-mode');
     expect(claudeArgs).toContain('plan');
+    expect(claudeArgs).toContain('--max-turns');
+    expect(claudeArgs).toContain('1');
     expect(claudeArgs).toContain('--no-session-persistence');
     expect(claudeArgs.join(' ')).not.toContain('SUPER_SECRET_PROMPT_TEXT');
 
@@ -97,10 +100,20 @@ describe('security, driver args & process runner', () => {
     expect(geminiArgs).toContain('--sandbox');
     expect(geminiArgs).not.toContain('--yolo');
     expect(geminiArgs.join(' ')).not.toContain('SUPER_SECRET_PROMPT_TEXT');
+    const geminiTempFiles = geminiDriver.buildTempFiles?.(baseOpts) ?? [];
+    expect(geminiTempFiles).toHaveLength(1);
+    expect(geminiTempFiles[0]?.relativePath).toBe('.gemini/settings.json');
+    expect(JSON.parse(geminiTempFiles[0]?.content ?? '{}')).toEqual({
+      mcpServers: {},
+      tools: { exclude: ['*'] },
+    });
 
     const codexArgs = codexDriver.buildArgs(baseOpts);
     expect(codexArgs).toContain('--sandbox');
     expect(codexArgs).toContain('read-only');
+    expect(codexArgs).toContain('--skip-git-repo-check');
+    expect(codexArgs).toContain('-c');
+    expect(codexArgs).toContain('mcp_servers={}');
     expect(codexArgs[codexArgs.length - 1]).toBe('-');
     expect(codexArgs.join(' ')).not.toContain('SUPER_SECRET_PROMPT_TEXT');
 
@@ -108,6 +121,13 @@ describe('security, driver args & process runner', () => {
     expect(opencodeArgs).toEqual(['run', '--format', 'json', '-m', 'test-model']);
     expect(opencodeDriver.buildEnv?.(baseOpts)).toMatchObject({
       OPENCODE_PERMISSION: '{"edit":"deny","bash":"deny","write":"deny"}',
+    });
+    const opencodeTempFiles = opencodeDriver.buildTempFiles?.(baseOpts) ?? [];
+    expect(opencodeTempFiles).toHaveLength(1);
+    expect(opencodeTempFiles[0]?.relativePath).toBe('opencode.json');
+    expect(JSON.parse(opencodeTempFiles[0]?.content ?? '{}')).toEqual({
+      tools: { '*': false },
+      mcp: {},
     });
   });
 
@@ -156,18 +176,23 @@ describe('security, driver args & process runner', () => {
       }),
     ).toThrow(/Unsafe argument rejected/);
 
-    // Non-JS .cmd fallback allows safe args including empty string '' (for claude/gemini).
-    const fallback = prepareSpawnCommand(shimPath, ['--tools', '', '-m', 'sonnet'], {
-      platform: 'win32',
-      env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
-      readShim: () => '@echo off\nreal.exe %*',
-    });
+    // Non-JS .cmd fallback allows safe args including empty string '' and codex -c mcp_servers={}.
+    const fallback = prepareSpawnCommand(
+      shimPath,
+      ['--tools', '', '--strict-mcp-config', '-c', 'mcp_servers={}', '-m', 'sonnet'],
+      {
+        platform: 'win32',
+        env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+        readShim: () => '@echo off\nreal.exe %*',
+      },
+    );
     expect(fallback.shell).toBe(false);
     expect(fallback.command).toBe('C:\\Windows\\System32\\cmd.exe');
     expect(fallback.windowsVerbatimArguments).toBe(true);
     expect(fallback.args[0]).toBe('/d');
     expect(fallback.args[1]).toBe('/s');
     expect(fallback.args[2]).toBe('/c');
+    expect(fallback.args[3]).toContain('mcp_servers={}');
   });
 
   it('strips bridge/gateway secrets from subprocess environment', () => {
@@ -317,5 +342,63 @@ describe('security, driver args & process runner', () => {
     expect(result.stderr).not.toContain('topsecret123');
     expect(result.stderr).toContain('[REDACTED]');
     expect(existsSync(handle.cwd)).toBe(false);
+  });
+
+  it('writes isolated driver tempFiles before spawn, rejects path traversal, and deletes them after exit', async () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), 'cli-bridge-tempfiles-'));
+    tempDirs.push(tempRoot);
+
+    const handle = await runCliProcess({
+      binaryPath: FAKE_CLI_PATH,
+      args: [],
+      prompt: 'check temp files',
+      requestId: 'tempfiles-req',
+      timeoutMs: 10000,
+      signal: new AbortController().signal,
+      tempRootDir: tempRoot,
+      tempFiles: [
+        { relativePath: 'opencode.json', content: '{"tools":{"*":false},"mcp":{}}' },
+        {
+          relativePath: '.gemini/settings.json',
+          content: '{"mcpServers":{},"tools":{"exclude":["*"]}}',
+        },
+      ],
+      baseEnv: {
+        ...process.env,
+        FAKE_CLI_MODE: 'inspect',
+      },
+    });
+
+    const chunks: Buffer[] = [];
+    for await (const chunk of handle.stdout) {
+      chunks.push(chunk);
+    }
+    const result = await handle.done;
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(handle.cwd)).toBe(false);
+
+    const line = JSON.parse(Buffer.concat(chunks).toString('utf8').trim()) as { text: string };
+    const inspect = JSON.parse(line.text) as { cwdFiles: Record<string, string> };
+    expect(JSON.parse(inspect.cwdFiles['opencode.json'] ?? '{}')).toEqual({
+      tools: { '*': false },
+      mcp: {},
+    });
+    expect(JSON.parse(inspect.cwdFiles['.gemini/settings.json'] ?? '{}')).toEqual({
+      mcpServers: {},
+      tools: { exclude: ['*'] },
+    });
+
+    await expect(
+      runCliProcess({
+        binaryPath: FAKE_CLI_PATH,
+        args: [],
+        prompt: 'traversal',
+        requestId: 'traversal-req',
+        timeoutMs: 5000,
+        signal: new AbortController().signal,
+        tempRootDir: tempRoot,
+        tempFiles: [{ relativePath: '../escape.json', content: '{}' }],
+      }),
+    ).rejects.toThrow(/Invalid isolated temp file path/);
   });
 });

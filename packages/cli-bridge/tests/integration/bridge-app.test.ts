@@ -54,6 +54,8 @@ function makeConfig(
     codexBin: string;
     opencodeBin: string;
     outputMode: 'auto' | 'ndjson' | 'text';
+    toolCallingEnabled: boolean;
+    agyToolCallingEnabled: boolean;
   }> = {},
 ): BridgeConfig {
   const missing = path.join(tmpdir(), 'definitely-missing-cli-binary-xyz');
@@ -76,8 +78,14 @@ function makeConfig(
   if (overrides.outputMode) {
     env.CLI_BRIDGE_AGY_OUTPUT_MODE = overrides.outputMode;
   }
+  if (overrides.toolCallingEnabled !== undefined) {
+    env.CLI_BRIDGE_TOOL_CALLING_ENABLED = String(overrides.toolCallingEnabled);
+  }
   const config = loadBridgeConfig({ env });
   config.server.port = 0;
+  if (overrides.agyToolCallingEnabled !== undefined) {
+    config.toolCalling.perDriver.agy = overrides.agyToolCallingEnabled;
+  }
   if (overrides.healthRefreshMinIntervalMs !== undefined) {
     config.server.healthRefreshMinIntervalMs = overrides.healthRefreshMinIntervalMs;
   }
@@ -201,10 +209,11 @@ describe('cli-bridge HTTP integration', () => {
     ).toBe(200);
   });
 
-  it('rejects tools, functions, role:tool, tool_calls, and multimodal parts with 400', async () => {
-    const { baseUrl } = await boot(makeConfig());
+  it('rejects tools/tool_calls when toolCalling.enabled=false or perDriver=false, and always rejects legacy functions and multimodal parts with 400', async () => {
+    // 1. Global toolCalling.enabled = false -> 400 tools_not_supported for all tool features
+    const disabled = await boot(makeConfig({ toolCallingEnabled: false }));
 
-    const cases = [
+    const toolCases = [
       {
         model: 'agy',
         messages: [{ role: 'user', content: 'hi' }],
@@ -233,8 +242,8 @@ describe('cli-bridge HTTP integration', () => {
       },
     ];
 
-    for (const payload of cases) {
-      const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+    for (const payload of toolCases) {
+      const res = await fetch(`${disabled.baseUrl}/v1/chat/completions`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -245,7 +254,39 @@ describe('cli-bridge HTTP integration', () => {
       expect(body.error.code).toBe('tools_not_supported');
     }
 
-    const mmRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+    // 2. toolCalling.enabled = true, but perDriver.agy = false -> 400 tools_not_supported
+    const perDriverDisabled = await boot(
+      makeConfig({ toolCallingEnabled: true, agyToolCallingEnabled: false }),
+    );
+    const pdRes = await fetch(`${perDriverDisabled.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'agy',
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'get_weather' } }],
+      }),
+    });
+    expect(pdRes.status).toBe(400);
+    const pdBody = (await pdRes.json()) as { error: { code: string } };
+    expect(pdBody.error.code).toBe('tools_not_supported');
+
+    // 3. toolCalling.enabled = true -> still rejects legacy functions & multimodal parts with 400
+    const enabled = await boot(makeConfig({ toolCallingEnabled: true }));
+    const legacyFnRes = await fetch(`${enabled.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'agy',
+        messages: [{ role: 'user', content: 'hi' }],
+        functions: [{ name: 'legacy_fn' }],
+      }),
+    });
+    expect(legacyFnRes.status).toBe(400);
+    const legacyFnBody = (await legacyFnRes.json()) as { error: { code: string } };
+    expect(legacyFnBody.error.code).toBe('tools_not_supported');
+
+    const mmRes = await fetch(`${enabled.baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

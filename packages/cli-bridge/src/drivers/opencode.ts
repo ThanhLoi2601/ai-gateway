@@ -9,8 +9,20 @@ import {
   type CliDriver,
   type DriverParseState,
   type DriverRunOptions,
+  type IsolatedTempFile,
   isRecord,
 } from '../core/types.js';
+
+const OPENCODE_ISOLATED_CONFIG_JSON = JSON.stringify(
+  {
+    tools: {
+      '*': false,
+    },
+    mcp: {},
+  },
+  null,
+  2,
+);
 
 export const opencodeDriver: CliDriver = {
   id: 'opencode',
@@ -34,6 +46,15 @@ export const opencodeDriver: CliDriver = {
       OPENCODE_PERMISSION: '{"edit":"deny","bash":"deny","write":"deny"}',
       OPENCODE_DISABLE_AUTOUPDATE: '1',
     };
+  },
+
+  buildTempFiles(): IsolatedTempFile[] {
+    return [
+      {
+        relativePath: 'opencode.json',
+        content: OPENCODE_ISOLATED_CONFIG_JSON,
+      },
+    ];
   },
 
   mapNdjsonEvent(parsed: Record<string, unknown>, state: DriverParseState): BridgeStreamEvent[] {

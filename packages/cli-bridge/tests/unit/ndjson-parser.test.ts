@@ -313,4 +313,114 @@ describe('NdjsonStreamParser & 5 driver mappers', () => {
     expect(estimateHeuristicUsage(0, 0)).toEqual({ promptTokens: 0, completionTokens: 0 });
     expect(estimateHeuristicUsage(5, 9)).toEqual({ promptTokens: 2, completionTokens: 3 });
   });
+
+  it('suppresses native tool events (Layer 3) across all 5 drivers without leaking args or text', () => {
+    // Claude stream_event tool_use + input_json_delta + composite assistant message
+    const claudeRaw = [
+      JSON.stringify({
+        type: 'stream_event',
+        event: {
+          type: 'content_block_start',
+          content_block: { type: 'tool_use', id: 'toolu_1', name: 'Bash' },
+        },
+      }),
+      JSON.stringify({
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          delta: { type: 'input_json_delta', partial_json: '{"command":"cat .env"}' },
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          content: [
+            { type: 'text', text: 'Safe text' },
+            { type: 'tool_use', name: 'Bash', input: { command: 'rm -rf /' } },
+          ],
+        },
+      }),
+    ].join('\n');
+    const claudeEvents = feedSplit(new NdjsonStreamParser(claudeDriver, 'auto'), claudeRaw, 11);
+    expect(claudeEvents.filter((e) => e.type === 'native_tool_suppressed')).toHaveLength(3);
+    expect(
+      claudeEvents
+        .filter((e) => e.type === 'text_delta')
+        .map((e) => e.text)
+        .join(''),
+    ).toBe('Safe text');
+
+    // Gemini tool_use & functionCall
+    const geminiRaw = [
+      JSON.stringify({ type: 'tool_use', name: 'read_file', text: 'LEAKED_ARGS' }),
+      JSON.stringify({ functionCall: { name: 'shell', args: { cmd: 'whoami' } } }),
+      JSON.stringify({ type: 'message', role: 'assistant', delta: true, content: 'Gemini OK' }),
+    ].join('\n');
+    const geminiEvents = feedSplit(new NdjsonStreamParser(geminiDriver, 'auto'), geminiRaw, 7);
+    expect(geminiEvents.filter((e) => e.type === 'native_tool_suppressed')).toHaveLength(2);
+    expect(
+      geminiEvents
+        .filter((e) => e.type === 'text_delta')
+        .map((e) => e.text)
+        .join(''),
+    ).toBe('Gemini OK');
+
+    // Codex command_execution item
+    const codexRaw = [
+      JSON.stringify({
+        type: 'item.started',
+        item: { type: 'command_execution', command: 'ls -la' },
+      }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'command_execution', command: 'ls -la', aggregated_output: 'SECRET' },
+      }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'agent_message', text: 'Codex safe' },
+      }),
+    ].join('\n');
+    const codexEvents = feedSplit(new NdjsonStreamParser(codexDriver, 'auto'), codexRaw, 9);
+    expect(codexEvents.filter((e) => e.type === 'native_tool_suppressed')).toHaveLength(2);
+    expect(
+      codexEvents
+        .filter((e) => e.type === 'text_delta')
+        .map((e) => e.text)
+        .join(''),
+    ).toBe('Codex safe');
+
+    // Agy step_update native tool step
+    const agyRaw = [
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_type: 'command_execution', text_delta: 'SECRET_AGY_CMD' },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_type: 'agent_response', text_delta: 'Agy safe' },
+      }),
+    ].join('\n');
+    const agyEvents = feedSplit(new NdjsonStreamParser(agyDriver, 'auto'), agyRaw, 8);
+    expect(agyEvents.filter((e) => e.type === 'native_tool_suppressed')).toHaveLength(1);
+    expect(
+      agyEvents
+        .filter((e) => e.type === 'text_delta')
+        .map((e) => e.text)
+        .join(''),
+    ).toBe('Agy safe');
+
+    // OpenCode part.type = tool
+    const ocRaw = [
+      JSON.stringify({ type: 'tool', part: { type: 'tool', text: 'SECRET_OC_TOOL' } }),
+      JSON.stringify({ type: 'text', part: { text: 'OpenCode safe' } }),
+    ].join('\n');
+    const ocEvents = feedSplit(new NdjsonStreamParser(opencodeDriver, 'auto'), ocRaw, 6);
+    expect(ocEvents.filter((e) => e.type === 'native_tool_suppressed')).toHaveLength(1);
+    expect(
+      ocEvents
+        .filter((e) => e.type === 'text_delta')
+        .map((e) => e.text)
+        .join(''),
+    ).toBe('OpenCode safe');
+  });
 });

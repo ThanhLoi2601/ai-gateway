@@ -18,7 +18,15 @@ export const codexDriver: CliDriver = {
   defaultBinary: 'codex',
 
   buildArgs(options: DriverRunOptions): string[] {
-    const args = ['exec', '--json', '--sandbox', 'read-only', '--skip-git-repo-check'];
+    const args = [
+      'exec',
+      '--json',
+      '--sandbox',
+      'read-only',
+      '--skip-git-repo-check',
+      '-c',
+      'mcp_servers={}',
+    ];
 
     if (options.model) {
       args.push('-m', options.model);

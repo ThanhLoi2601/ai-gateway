@@ -5,6 +5,7 @@ import type {
   ToolChoice,
   ToolDefinition,
 } from './chat-request-schema.js';
+import type { ToolCallParseError } from './tool-call-parser.js';
 import { isRecord } from './types.js';
 
 export type ToolSerializationErrorCode =
@@ -81,6 +82,7 @@ const PASS2_STRUCTURAL_KEYS: ReadonlySet<string> = new Set([
   'allOf',
   'not',
   'additionalProperties',
+  '$ref',
   '$defs',
   'definitions',
 ]);
@@ -136,6 +138,7 @@ export function sanitizeSentinelContent(
     escapeRegExp(resultTagName),
     'tool_protocol',
     'available_tools',
+    'system',
     'conversation',
     'turn',
   ].join('|');
@@ -683,5 +686,72 @@ export function serializeToolPrompt(input: SerializeToolPromptInput): Serialized
     toolSchemaBytes: compactedTools ? compactedTools.bytes : 0,
     compactionPass: compactedTools ? compactedTools.pass : 0,
     toolsCount: compactedTools ? compactedTools.toolNames.length : 0,
+  };
+}
+
+export interface BuildToolRepairPromptInput {
+  originalPrompt: string;
+  previousOutput: string;
+  errors: readonly ToolCallParseError[];
+  allowedToolNames: readonly string[];
+  forcedToolName?: string;
+  effectiveToolChoice: 'auto' | 'required' | 'forced';
+  parallelToolCalls: boolean;
+  tagName?: string;
+}
+
+const MAX_REPAIR_PREVIOUS_OUTPUT_CHARS = 4096;
+
+export function buildToolRepairPrompt(input: BuildToolRepairPromptInput): {
+  prompt: string;
+  promptChars: number;
+} {
+  const tagName = input.tagName ?? DEFAULT_TOOL_CALLING_CONFIG.tagName;
+  const trimmedPrev = input.previousOutput.trim();
+  const cappedPrev =
+    trimmedPrev.length > MAX_REPAIR_PREVIOUS_OUTPUT_CHARS
+      ? `${trimmedPrev.slice(0, MAX_REPAIR_PREVIOUS_OUTPUT_CHARS)}…[truncated]`
+      : trimmedPrev;
+  const safePrev = cappedPrev.replace(
+    /(<\/?)(repair_request|previous_output)(?=[\s>/])/gi,
+    '$1$2\u200B',
+  );
+
+  const errorLines =
+    input.errors.length > 0
+      ? input.errors.map((err, idx) => `${idx + 1}. [${err.code}] ${err.message}`)
+      : ['1. Your previous response did not contain a valid tool call block.'];
+
+  const toolConstraint =
+    input.effectiveToolChoice === 'forced' && input.forcedToolName
+      ? `You MUST emit a valid <${tagName}>...</${tagName}> block calling ONLY "${input.forcedToolName}".`
+      : input.effectiveToolChoice === 'required'
+        ? `You MUST emit at least one valid <${tagName}>...</${tagName}> block using one of: [${input.allowedToolNames.join(', ')}].`
+        : `Fix your <${tagName}>...</${tagName}> block using one of [${input.allowedToolNames.join(', ')}], or reply with plain text without malformed tags if no tool is needed.`;
+
+  const parallelConstraint = input.parallelToolCalls
+    ? ''
+    : `\nEmit AT MOST ONE <${tagName}>...</${tagName}> block.`;
+
+  const repairSection = [
+    '<repair_request>',
+    'Your previous response failed tool-call validation and was NOT sent to the client.',
+    'Validation errors:',
+    ...errorLines,
+    '<previous_output>',
+    safePrev,
+    '</previous_output>',
+    'INSTRUCTIONS:',
+    `- ${toolConstraint}${parallelConstraint}`,
+    `- Inside <${tagName}>...</${tagName}>, output ONLY one valid raw JSON object {"name":"tool_name","arguments":{...}} with no markdown code fences.`,
+    '- Do NOT invoke any native/built-in CLI tools.',
+    '- Output ONLY the corrected response now.',
+    '</repair_request>',
+  ].join('\n');
+
+  const prompt = `${input.originalPrompt}\n\n${repairSection}`;
+  return {
+    prompt,
+    promptChars: prompt.length,
   };
 }

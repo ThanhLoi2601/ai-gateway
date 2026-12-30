@@ -427,4 +427,37 @@ describe('ToolCallStreamParser & parseToolCallsFromText', () => {
     expect(res.toolCalls[0]?.function.name).toBe('read');
     expect(res.finishReason).toBe('tool_calls');
   });
+
+  it('allows payloads exactly at maxSingleToolCallBytes even when CLOSE_TAG is split across chunks', () => {
+    const prefix = '{"name":"read","arguments":{"p":"';
+    const suffix = '"}}';
+    const maxBytes = 128;
+    const fillerLen = maxBytes - Buffer.byteLength(prefix + suffix, 'utf8');
+    const exactPayload = `${prefix}${'a'.repeat(fillerLen)}${suffix}`;
+    expect(Buffer.byteLength(exactPayload, 'utf8')).toBe(maxBytes);
+
+    const full = `<gw_tool_call>${exactPayload}</gw_tool_call>`;
+    // Split right in the middle of '</gw_tool_call>' so partial close tag sits in toolBuf.
+    const splitPoint = '<gw_tool_call>'.length + exactPayload.length + 7;
+    const chunks = [full.slice(0, splitPoint), full.slice(splitPoint)];
+
+    const res = runWithChunker(full, chunks, {
+      allowedToolNames: ['read'],
+      maxSingleToolCallBytes: maxBytes,
+    });
+    expect(res.parseErrors).toEqual([]);
+    expect(res.toolCalls).toHaveLength(1);
+    expect(res.toolCalls[0]?.function.name).toBe('read');
+    expect(res.finishReason).toBe('tool_calls');
+
+    // One byte over the limit MUST still be rejected.
+    const tooLargePayload = `${prefix}${'a'.repeat(fillerLen + 1)}${suffix}`;
+    const tooLargeFull = `<gw_tool_call>${tooLargePayload}</gw_tool_call>`;
+    const tooLargeRes = runWithChunker(tooLargeFull, [...tooLargeFull], {
+      allowedToolNames: ['read'],
+      maxSingleToolCallBytes: maxBytes,
+    });
+    expect(tooLargeRes.toolCalls).toEqual([]);
+    expect(tooLargeRes.parseErrors.some((e) => e.code === 'tool_call_too_large')).toBe(true);
+  });
 });

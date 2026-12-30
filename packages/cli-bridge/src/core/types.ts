@@ -52,12 +52,23 @@ export interface BridgeStreamEventError {
   code?: string;
 }
 
+export interface BridgeStreamEventNativeToolSuppressed {
+  type: 'native_tool_suppressed';
+  eventKind: string;
+}
+
 export type BridgeStreamEvent =
   | BridgeStreamEventTextDelta
   | BridgeStreamEventReasoningDelta
   | BridgeStreamEventUsage
   | BridgeStreamEventIgnore
-  | BridgeStreamEventError;
+  | BridgeStreamEventError
+  | BridgeStreamEventNativeToolSuppressed;
+
+export interface IsolatedTempFile {
+  relativePath: string;
+  content: string;
+}
 
 export interface DriverParseState {
   emittedDeltaText: boolean;
@@ -90,6 +101,7 @@ export interface CliDriver {
   readonly modelsArgs?: readonly string[];
   buildArgs(options: DriverRunOptions): string[];
   buildEnv?(options: DriverRunOptions): Record<string, string>;
+  buildTempFiles?(options: DriverRunOptions): IsolatedTempFile[];
   mapNdjsonEvent(parsed: Record<string, unknown>, state: DriverParseState): BridgeStreamEvent[];
   parseModelsOutput?(stdout: string): string[];
 }
@@ -134,6 +146,16 @@ const SENSITIVE_LOG_KEYS: ReadonlySet<string> = new Set([
   'completion',
   'content',
   'stdin',
+  'tools',
+  'arguments',
+  'tool_calls',
+  'toolcalls',
+  'rawoutput',
+  'raw_output',
+  'repairprompt',
+  'repair_prompt',
+  'toolresult',
+  'tool_result',
 ]);
 
 export function redactSecrets(input: string, extraSecrets: readonly string[] = []): string {

@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify tag matches monorepo version & CHANGELOG
+        run: node scripts/release-check.mjs --tag "${GITHUB_REF_NAME}"
+
+      - name: Check Linux shell script syntax
+        run: bash -n scripts/linux/*.sh
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Run tests
+        run: env -u CODEX_HOME pnpm test
+
+      - name: Build all packages
+        run: pnpm build
+
+      - name: Extract release notes from CHANGELOG.md
+        run: node scripts/release-check.mjs --tag "${GITHUB_REF_NAME}" --extract-notes > release-notes.md
+
+      - name: Package build archive and SHA-256 checksums
+        run: |
+          mkdir -p release-artifacts
+          archive="ai-gateway-${GITHUB_REF_NAME}-dist.tar.gz"
+          tar -czf "release-artifacts/${archive}" \
+            dist \
+            web/dist \
+            packages/cli-bridge/dist \
+            drizzle \
+            scripts/linux \
+            deploy \
+            config/gateway.example.yaml \
+            .env.example \
+            package.json \
+            web/package.json \
+            packages/cli-bridge/package.json \
+            pnpm-lock.yaml \
+            pnpm-workspace.yaml \
+            CHANGELOG.md \
+            README.md
+          (
+            cd release-artifacts
+            sha256sum "${archive}" > SHA256SUMS.txt
+          )
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease_args=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            "release-artifacts/ai-gateway-${GITHUB_REF_NAME}-dist.tar.gz" \
+            "release-artifacts/SHA256SUMS.txt" \
+            --title "Unified AI Provider ${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md \
+            --verify-tag \
+            "${prerelease_args[@]}"

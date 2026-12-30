@@ -743,4 +743,94 @@ describe('PR 5 dynamic Admin APIs, credential probing, logs pagination, and play
     expect(timeFiltered.total).toBe(1);
     expect(timeFiltered.items[0]?.id).toBe('api-log-1');
   });
+
+  it('omits temperature in upstream request when playground omits it, and forwards explicit temperature when set', async () => {
+    const upstreamBodies: Array<Record<string, unknown>> = [];
+    const mockFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      upstreamBodies.push(body);
+      const model = typeof body.model === 'string' ? body.model : 'gpt-4.1';
+      if (body.stream === true) {
+        return new Response(makeOpenAISseBody(model, 'stream ok'), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return new Response(makeOpenAICompletionJson(model, 'non-stream ok'), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    });
+
+    const { app } = setup({ fetchImpl: mockFetch });
+
+    await app.request('/admin/providers', {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        id: 'pg-temp-openai',
+        displayName: 'PG Temp OpenAI',
+        type: 'openai',
+        baseUrl: 'https://pg-temp.example.com/v1',
+      }),
+    });
+    await app.request('/admin/credentials', {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        providerId: 'pg-temp-openai',
+        label: 'k1',
+        apiKey: 'sk-pg-temp-secret-00012345',
+      }),
+    });
+    await app.request('/admin/aliases', {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        alias: 'pg-temp-model',
+        targets: [{ provider: 'pg-temp-openai', model: 'gpt-5' }],
+      }),
+    });
+
+    // 1. Default (no temperature sent) -> non-stream upstream body must NOT contain temperature
+    const defaultNsRes = await app.request('/admin/playground/chat', {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        model: 'pg-temp-model',
+        messages: [{ role: 'user', content: 'default temperature non-stream' }],
+      }),
+    });
+    expect(defaultNsRes.status).toBe(200);
+
+    // 2. Default (no temperature sent) -> stream upstream body must NOT contain temperature
+    const defaultStreamRes = await app.request('/admin/playground/chat', {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        model: 'pg-temp-model',
+        stream: true,
+        messages: [{ role: 'user', content: 'default temperature stream' }],
+      }),
+    });
+    expect(defaultStreamRes.status).toBe(200);
+    await defaultStreamRes.text();
+
+    // 3. Explicit temperature >= 1 -> forwarded verbatim to upstream
+    const explicitRes = await app.request('/admin/playground/chat', {
+      method: 'POST',
+      headers: adminHeaders(),
+      body: JSON.stringify({
+        model: 'pg-temp-model',
+        temperature: 1.3,
+        messages: [{ role: 'user', content: 'explicit temperature' }],
+      }),
+    });
+    expect(explicitRes.status).toBe(200);
+
+    expect(upstreamBodies).toHaveLength(3);
+    expect('temperature' in (upstreamBodies[0] ?? {})).toBe(false);
+    expect('temperature' in (upstreamBodies[1] ?? {})).toBe(false);
+    expect(upstreamBodies[2]?.temperature).toBe(1.3);
+  });
 });

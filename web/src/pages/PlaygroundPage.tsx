@@ -21,6 +21,15 @@ import { Badge } from '../components/Badge';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { ApiError, listAliases, listProviders } from '../lib/api';
 import { formatCompactNumber, formatMs, formatUsd } from '../lib/format';
+import {
+  PLAYGROUND_TEMPERATURE_INITIAL,
+  PLAYGROUND_TEMPERATURE_MAX,
+  PLAYGROUND_TEMPERATURE_MIN,
+  PLAYGROUND_TEMPERATURE_STEP,
+  buildPlaygroundChatPayload,
+  formatPlaygroundTemperature,
+  parsePlaygroundTemperatureInput,
+} from '../lib/playground';
 import { streamPlaygroundChat } from '../lib/sse';
 import type { AliasItem, PlaygroundMessage, PlaygroundMeta, ProviderItem } from '../lib/types';
 
@@ -155,7 +164,7 @@ export function PlaygroundPage() {
   const [customModel, setCustomModel] = useState('');
   const [protocol, setProtocol] = useState<'openai' | 'anthropic'>('openai');
   const [systemPrompt, setSystemPrompt] = useState('');
-  const [temperature, setTemperature] = useState('0.7');
+  const [temperature, setTemperature] = useState<number | null>(null);
   const [maxTokens, setMaxTokens] = useState('1024');
 
   const [messages, setMessages] = useState<TranscriptMessage[]>([]);
@@ -276,12 +285,15 @@ export function PlaygroundPage() {
       return;
     }
 
-    const parsedTemp = temperature.trim().length > 0 ? Number(temperature.trim()) : undefined;
     if (
-      parsedTemp !== undefined &&
-      (!Number.isFinite(parsedTemp) || parsedTemp < 0 || parsedTemp > 2)
+      temperature !== null &&
+      (!Number.isFinite(temperature) ||
+        temperature < PLAYGROUND_TEMPERATURE_MIN ||
+        temperature > PLAYGROUND_TEMPERATURE_MAX)
     ) {
-      setGlobalError('Temperature must be between 0 and 2.');
+      setGlobalError(
+        `Temperature must be between ${PLAYGROUND_TEMPERATURE_MIN} and ${PLAYGROUND_TEMPERATURE_MAX}.`,
+      );
       return;
     }
 
@@ -323,50 +335,48 @@ export function PlaygroundPage() {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const payload = buildPlaygroundChatPayload({
+      model: effectiveModel,
+      messages: history,
+      system: systemPrompt,
+      stream: true,
+      temperature,
+      maxTokens: parsedMaxTokens,
+      protocol,
+    });
+
     try {
-      await streamPlaygroundChat(
-        {
-          model: effectiveModel,
-          messages: history,
-          system: systemPrompt.trim() || undefined,
-          stream: true,
-          temperature: parsedTemp,
-          maxTokens: parsedMaxTokens,
-          protocol,
-        },
-        controller.signal,
-        (evt) => {
-          if (evt.event === 'delta') {
-            setMessages((prev) =>
-              prev.map((msg) => {
-                if (msg.id !== assistantId) {
-                  return msg;
-                }
-                if (evt.data.type === 'reasoning') {
-                  return { ...msg, reasoning: (msg.reasoning ?? '') + evt.data.text };
-                }
-                return { ...msg, content: msg.content + evt.data.text };
-              }),
-            );
-          } else if (evt.event === 'meta') {
-            setMessages((prev) =>
-              prev.map((msg) => (msg.id === assistantId ? { ...msg, meta: evt.data } : msg)),
-            );
-          } else if (evt.event === 'error') {
-            setMessages((prev) =>
-              prev.map((msg) =>
-                msg.id === assistantId
-                  ? { ...msg, error: `${evt.data.code}: ${evt.data.message}`, streaming: false }
-                  : msg,
-              ),
-            );
-          } else if (evt.event === 'done') {
-            setMessages((prev) =>
-              prev.map((msg) => (msg.id === assistantId ? { ...msg, streaming: false } : msg)),
-            );
-          }
-        },
-      );
+      await streamPlaygroundChat(payload, controller.signal, (evt) => {
+        if (evt.event === 'delta') {
+          setMessages((prev) =>
+            prev.map((msg) => {
+              if (msg.id !== assistantId) {
+                return msg;
+              }
+              if (evt.data.type === 'reasoning') {
+                return { ...msg, reasoning: (msg.reasoning ?? '') + evt.data.text };
+              }
+              return { ...msg, content: msg.content + evt.data.text };
+            }),
+          );
+        } else if (evt.event === 'meta') {
+          setMessages((prev) =>
+            prev.map((msg) => (msg.id === assistantId ? { ...msg, meta: evt.data } : msg)),
+          );
+        } else if (evt.event === 'error') {
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.id === assistantId
+                ? { ...msg, error: `${evt.data.code}: ${evt.data.message}`, streaming: false }
+                : msg,
+            ),
+          );
+        } else if (evt.event === 'done') {
+          setMessages((prev) =>
+            prev.map((msg) => (msg.id === assistantId ? { ...msg, streaming: false } : msg)),
+          );
+        }
+      });
 
       setMessages((prev) =>
         prev.map((msg) => (msg.id === assistantId ? { ...msg, streaming: false } : msg)),
@@ -611,24 +621,69 @@ export function PlaygroundPage() {
           </div>
 
           <div>
-            <div className="mb-1.5 flex items-center justify-between">
-              <label htmlFor="pg-temp" className="text-xs font-medium text-[#4b5563]">
-                Temperature
-              </label>
-              <span className="tabular-nums-strict font-mono-code text-xs text-[#111827]">
-                {temperature || 'default'}
-              </span>
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              {temperature !== null ? (
+                <label htmlFor="pg-temp" className="text-xs font-medium text-[#4b5563]">
+                  Temperature
+                </label>
+              ) : (
+                <span className="text-xs font-medium text-[#4b5563]">Temperature</span>
+              )}
+              <div className="flex items-center gap-2">
+                <span
+                  className={`tabular-nums-strict font-mono-code text-xs ${
+                    temperature === null ? 'text-[#6b7280]' : 'font-medium text-[#111827]'
+                  }`}
+                >
+                  {formatPlaygroundTemperature(temperature)}
+                </span>
+                {temperature === null ? (
+                  <button
+                    type="button"
+                    onClick={() => setTemperature(PLAYGROUND_TEMPERATURE_INITIAL)}
+                    className="rounded border border-[#cbd2df] bg-white px-1.5 py-0.5 text-[11px] font-medium text-[#1d4ed8] hover:bg-[#eff1f5]"
+                  >
+                    Set
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setTemperature(null)}
+                    aria-label="Reset temperature to Default"
+                    className="rounded border border-[#cbd2df] bg-white px-1.5 py-0.5 text-[11px] font-medium text-[#4b5563] hover:bg-[#eff1f5] hover:text-[#111827]"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
             </div>
-            <input
-              id="pg-temp"
-              type="range"
-              min={0}
-              max={2}
-              step={0.1}
-              value={temperature || '0.7'}
-              onChange={(event) => setTemperature(event.target.value)}
-              className="w-full accent-[#1d4ed8]"
-            />
+            {temperature !== null ? (
+              <div>
+                <input
+                  id="pg-temp"
+                  type="range"
+                  min={PLAYGROUND_TEMPERATURE_MIN}
+                  max={PLAYGROUND_TEMPERATURE_MAX}
+                  step={PLAYGROUND_TEMPERATURE_STEP}
+                  value={temperature}
+                  onChange={(event) => {
+                    const next = parsePlaygroundTemperatureInput(event.target.value);
+                    if (next !== null) {
+                      setTemperature(next);
+                    }
+                  }}
+                  className="w-full accent-[#1d4ed8]"
+                />
+                <div className="tabular-nums-strict font-mono-code mt-0.5 flex items-center justify-between text-[10px] text-[#6b7280]">
+                  <span>1.0</span>
+                  <span>2.0</span>
+                </div>
+              </div>
+            ) : (
+              <p className="text-[11px] text-[#6b7280]">
+                Uses model/provider default (omitted from request).
+              </p>
+            )}
           </div>
 
           <div>

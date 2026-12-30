@@ -21,6 +21,7 @@ export const providers = sqliteTable('providers', {
   baseUrl: text('base_url').notNull(),
   defaultHeadersJson: text('default_headers_json'),
   supportsStreamIncludeUsage: integer('supports_stream_include_usage').notNull().default(1),
+  timeoutMs: integer('timeout_ms'),
   presetId: text('preset_id'),
   isActive: integer('is_active').notNull().default(1),
   createdAt: integer('created_at').notNull(),

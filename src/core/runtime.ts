@@ -31,6 +31,7 @@ export interface EffectiveProviderConfig {
   baseUrl: string;
   defaultHeaders?: Record<string, string>;
   supportsStreamIncludeUsage: boolean;
+  timeoutMs: number | null;
   presetId: string | null;
   isActive: boolean;
   source: ConfigSource;
@@ -229,6 +230,7 @@ export class GatewayRuntime {
           baseUrl: dbRow.baseUrl,
           defaultHeaders: parsedHeaders,
           supportsStreamIncludeUsage: dbRow.supportsStreamIncludeUsage === 1,
+          timeoutMs: dbRow.timeoutMs ?? null,
           presetId: dbRow.presetId ?? null,
           isActive: dbRow.isActive === 1,
           source: yamlProvider ? 'override' : 'db',
@@ -245,6 +247,7 @@ export class GatewayRuntime {
             ? { ...yamlProvider.defaultHeaders }
             : undefined,
           supportsStreamIncludeUsage: yamlProvider.supportsStreamIncludeUsage ?? true,
+          timeoutMs: yamlProvider.timeoutMs ?? null,
           presetId: null,
           isActive: true,
           source: 'yaml',
@@ -316,6 +319,7 @@ export class GatewayRuntime {
         baseUrl: provider.baseUrl,
         supportsStreamIncludeUsage: provider.supportsStreamIncludeUsage,
         defaultHeaders: provider.defaultHeaders ? { ...provider.defaultHeaders } : undefined,
+        ...(provider.timeoutMs !== null ? { timeoutMs: provider.timeoutMs } : {}),
         keys: activeKeys.map((k) => ({ label: k.label, apiKey: k.apiKey })),
       };
     }

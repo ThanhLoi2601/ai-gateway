@@ -14,6 +14,7 @@ import {
   aliasTargetSchema,
   httpUrlSchema,
   providerIdSchema,
+  providerTimeoutMsSchema,
   providerTypeSchema,
 } from '../config/schema.js';
 import type { GatewayExecutor } from '../core/executor.js';
@@ -55,6 +56,7 @@ const createProviderBodySchema = z.object({
   baseUrl: httpUrlSchema,
   defaultHeaders: z.record(z.string(), z.string()).nullable().optional(),
   supportsStreamIncludeUsage: z.boolean().optional().default(true),
+  timeoutMs: providerTimeoutMsSchema.nullable().optional(),
   presetId: z.string().trim().min(1).max(64).nullable().optional(),
   isActive: z.boolean().optional().default(true),
 });
@@ -65,6 +67,7 @@ const patchProviderBodySchema = z.object({
   baseUrl: httpUrlSchema.optional(),
   defaultHeaders: z.record(z.string(), z.string()).nullable().optional(),
   supportsStreamIncludeUsage: z.boolean().optional(),
+  timeoutMs: providerTimeoutMsSchema.nullable().optional(),
   presetId: z.string().trim().min(1).max(64).nullable().optional(),
   isActive: z.boolean().optional(),
 });
@@ -250,6 +253,7 @@ function serializeProvider(
     baseUrl: provider.baseUrl,
     defaultHeaders: provider.defaultHeaders ?? null,
     supportsStreamIncludeUsage: provider.supportsStreamIncludeUsage,
+    timeoutMs: provider.timeoutMs,
     presetId: provider.presetId,
     isActive: provider.isActive,
     source: provider.source,
@@ -662,6 +666,7 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
           ? JSON.stringify(parsed.data.defaultHeaders)
           : null,
         supportsStreamIncludeUsage: parsed.data.supportsStreamIncludeUsage ? 1 : 0,
+        timeoutMs: parsed.data.timeoutMs ?? null,
         presetId: parsed.data.presetId ?? null,
         isActive: parsed.data.isActive ? 1 : 0,
         createdAt: ts,
@@ -753,6 +758,7 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
                 ? 1
                 : 0
               : existingDb.supportsStreamIncludeUsage,
+          timeoutMs: patch.timeoutMs !== undefined ? patch.timeoutMs : existingDb.timeoutMs,
           presetId: patch.presetId !== undefined ? patch.presetId : existingDb.presetId,
           isActive: patch.isActive !== undefined ? (patch.isActive ? 1 : 0) : existingDb.isActive,
           updatedAt: ts,
@@ -779,6 +785,8 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
             (patch.supportsStreamIncludeUsage ?? yamlProvider.supportsStreamIncludeUsage ?? true)
               ? 1
               : 0,
+          timeoutMs:
+            patch.timeoutMs !== undefined ? patch.timeoutMs : (yamlProvider.timeoutMs ?? null),
           presetId: patch.presetId ?? null,
           isActive: (patch.isActive ?? true) ? 1 : 0,
           createdAt: ts,

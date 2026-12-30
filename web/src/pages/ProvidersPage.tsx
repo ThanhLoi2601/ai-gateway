@@ -163,6 +163,7 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
   const [provType, setProvType] = useState<ProviderType>('openai_compat');
   const [provBaseUrl, setProvBaseUrl] = useState('');
   const [provPresetId, setProvPresetId] = useState<string | null>(null);
+  const [provTimeoutMs, setProvTimeoutMs] = useState('');
   const [provSupportsUsage, setProvSupportsUsage] = useState(true);
   const [provIsActive, setProvIsActive] = useState(true);
   const [provHeaders, setProvHeaders] = useState<HeaderRow[]>([]);
@@ -425,6 +426,7 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
     setProvType('openai_compat');
     setProvBaseUrl('https://');
     setProvPresetId(null);
+    setProvTimeoutMs('');
     setProvSupportsUsage(true);
     setProvIsActive(true);
     setProvHeaders([]);
@@ -441,6 +443,7 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
     setProvType(preset.type);
     setProvBaseUrl(preset.baseUrl);
     setProvPresetId(preset.id);
+    setProvTimeoutMs(preset.timeoutMs !== undefined ? String(preset.timeoutMs) : '');
     setProvSupportsUsage(preset.supportsStreamIncludeUsage);
     setProvIsActive(true);
     setProvHeaders(headersObjectToRows(preset.defaultHeaders));
@@ -456,6 +459,7 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
     setProvType(provider.type);
     setProvBaseUrl(provider.baseUrl);
     setProvPresetId(provider.presetId);
+    setProvTimeoutMs(provider.timeoutMs !== null ? String(provider.timeoutMs) : '');
     setProvSupportsUsage(provider.supportsStreamIncludeUsage);
     setProvIsActive(provider.isActive);
     setProvHeaders(headersObjectToRows(provider.defaultHeaders));
@@ -473,6 +477,21 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
       return;
     }
 
+    let parsedTimeoutMs: number | null = null;
+    const trimmedTimeout = provTimeoutMs.trim();
+    if (trimmedTimeout.length > 0) {
+      if (!/^\d+$/.test(trimmedTimeout)) {
+        setProvError('First-byte timeout must be a whole number in milliseconds (1000–600000).');
+        return;
+      }
+      const num = Number.parseInt(trimmedTimeout, 10);
+      if (!Number.isSafeInteger(num) || num < 1000 || num > 600000) {
+        setProvError('First-byte timeout must be between 1000 and 600000 ms.');
+        return;
+      }
+      parsedTimeoutMs = num;
+    }
+
     setProvSaving(true);
     setProvError(null);
     try {
@@ -484,6 +503,7 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
           baseUrl,
           defaultHeaders: headersObj,
           supportsStreamIncludeUsage: provSupportsUsage,
+          timeoutMs: parsedTimeoutMs,
           isActive: provIsActive,
         });
       } else {
@@ -494,6 +514,7 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
           baseUrl,
           defaultHeaders: headersObj,
           supportsStreamIncludeUsage: provSupportsUsage,
+          timeoutMs: parsedTimeoutMs,
           presetId: provPresetId,
           isActive: provIsActive,
         });
@@ -1538,6 +1559,36 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
                 className="font-mono-code w-full rounded-lg border border-[#cbd2df] px-3 py-2 text-sm text-[#111827]"
               />
             </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="prov-timeout-ms"
+              className="mb-1.5 block text-sm font-medium text-[#111827]"
+            >
+              First-byte timeout (ms)
+              <span className="ml-1.5 text-xs font-normal text-[#6b7280]">(optional)</span>
+            </label>
+            <input
+              id="prov-timeout-ms"
+              type="number"
+              inputMode="numeric"
+              min={1000}
+              max={600000}
+              step={1000}
+              value={provTimeoutMs}
+              onChange={(event) => setProvTimeoutMs(event.target.value)}
+              placeholder={
+                provPresetId === 'host-cli-bridge' || provId.trim() === 'host-cli-bridge'
+                  ? '120000 (CLI Bridge default)'
+                  : '60000 (gateway default)'
+              }
+              className="font-mono-code tabular-nums-strict w-full rounded-lg border border-[#cbd2df] px-3 py-2 text-sm text-[#111827]"
+            />
+            <p className="mt-1 text-xs text-[#6b7280]">
+              Headers timeout before first response byte (1,000–600,000 ms). Leave empty to inherit
+              the gateway default; active streams are not cut off after first byte.
+            </p>
           </div>
 
           <div className="flex flex-wrap gap-6 pt-1">

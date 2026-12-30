@@ -14,6 +14,7 @@ import {
   isRecord,
   normalizeTransportError,
   readTextCapped,
+  resolveProviderConnectTimeoutMs,
 } from '../adapters/upstream/http-utils.js';
 import type { UpstreamAdapterRegistry } from '../adapters/upstream/registry.js';
 import type { GatewayConfig, ProviderType } from '../config/schema.js';
@@ -33,11 +34,25 @@ import type {
   CanonicalStreamEvent,
   CanonicalUsage,
 } from './canonical.js';
-import { GatewayError, classifyRetryability, isClientAbortError } from './errors.js';
+import {
+  GatewayError,
+  classifyRetryability,
+  isClientAbortError,
+  mapUpstreamHttpError,
+  toOpenAIErrorPayload,
+} from './errors.js';
 import type { KeyPool } from './key-pool.js';
+import {
+  OpenAIResponsesSseUsageTap,
+  buildOpenAIResponsesHeaders,
+  buildOpenAIResponsesUrl,
+  extractOpenAIResponsesNonStreamUsageFromParsed,
+  isProviderSupportedForResponses,
+  mapOpenAIResponsesErrorPayload,
+} from './openai-responses-passthrough.js';
 import type { PricingService } from './pricing.js';
 import type { GatewayRouter } from './router.js';
-import type { GatewayRuntime } from './runtime.js';
+import type { EffectiveProviderConfig, GatewayRuntime } from './runtime.js';
 
 export interface ExecuteParams {
   canonicalRequest: CanonicalRequest;
@@ -147,6 +162,37 @@ export type AnthropicCountTokensResult =
       resolvedModel: string;
     };
 
+export interface ExecuteOpenAIResponsesParams {
+  requestId: string;
+  requestedModel: string;
+  rawPayload: Record<string, unknown>;
+  stream: boolean;
+  virtualKey?: AuthenticatedVirtualKey;
+  usageSource?: UsageSource;
+  signal: AbortSignal;
+}
+
+export type OpenAIResponsesExecutionResult =
+  | {
+      mode: 'passthrough_json';
+      rawBody: string;
+      contentType: string;
+      providerId: string;
+      resolvedModel: string;
+      credentialLabel: string;
+      fallbackCount: number;
+      latencyMs: number;
+      costUsd: number;
+    }
+  | {
+      mode: 'passthrough_stream';
+      body: ReadableStream<Uint8Array>;
+      providerId: string;
+      resolvedModel: string;
+      credentialLabel: string;
+      fallbackCount: number;
+    };
+
 export interface GatewayExecutorOptions {
   runtime?: GatewayRuntime;
   config?: GatewayConfig;
@@ -164,6 +210,7 @@ interface ExecutionSnapshot {
   config: GatewayConfig;
   router: GatewayRouter;
   keyPool: KeyPool;
+  providers?: Map<string, EffectiveProviderConfig>;
 }
 
 function createClientAbortError(providerId?: string, model?: string): GatewayError {
@@ -242,6 +289,7 @@ export class GatewayExecutor {
         config: snap.gatewayConfig,
         router: snap.router,
         keyPool: snap.keyPool,
+        providers: snap.providers,
       };
     }
     if (!this.staticSnapshot) {
@@ -813,10 +861,14 @@ export class GatewayExecutor {
           lastModel = target.model;
           lastCredentialLabel = credential.label;
 
+          const connectTimeoutMs = resolveProviderConnectTimeoutMs(
+            providerConfig,
+            snapshot.config.server,
+          );
           const abortState = createAttemptAbortState(
             params.signal,
-            snapshot.config.server.connectTimeoutMs,
-            snapshot.config.server.requestTimeoutMs,
+            connectTimeoutMs,
+            params.stream ? undefined : snapshot.config.server.requestTimeoutMs,
           );
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
@@ -1603,9 +1655,13 @@ export class GatewayExecutor {
       }
       triedLabels.add(credential.label);
 
+      const connectTimeoutMs = resolveProviderConnectTimeoutMs(
+        providerConfig,
+        snapshot.config.server,
+      );
       const abortState = createAttemptAbortState(
         params.signal,
-        snapshot.config.server.connectTimeoutMs,
+        connectTimeoutMs,
         snapshot.config.server.requestTimeoutMs,
       );
 
@@ -1713,6 +1769,578 @@ export class GatewayExecutor {
         abortState.cleanup();
       }
     }
+  }
+
+  async executeOpenAIResponses(
+    params: ExecuteOpenAIResponsesParams,
+  ): Promise<OpenAIResponsesExecutionResult> {
+    const startedAtMs = this.now();
+    const snapshot = this.captureSnapshot();
+    const route = this.resolveRouteByFieldsOrRecord(snapshot.router, {
+      requestId: params.requestId,
+      requestedModel: params.requestedModel,
+      virtualKey: params.virtualKey,
+      usageSource: params.usageSource,
+      isStream: params.stream,
+      startedAtMs,
+    });
+
+    const recordUsage = (input: {
+      providerId: string;
+      resolvedModel: string;
+      credentialLabel: string | null;
+      statusCode: number;
+      errorCode?: string | null;
+      fallbackCount: number;
+      latencyMs: number;
+      ttftMs: number | null;
+      usage?: CanonicalUsage;
+      costUsd?: number;
+    }): void => {
+      if (!params.virtualKey) {
+        return;
+      }
+      this.usageQueue.enqueue({
+        requestId: params.requestId,
+        virtualKeyId: params.virtualKey.id,
+        requestedModel: params.requestedModel,
+        resolvedProvider: input.providerId,
+        resolvedModel: input.resolvedModel,
+        credentialLabel: input.credentialLabel,
+        isStream: params.stream,
+        statusCode: input.statusCode,
+        errorCode: input.errorCode ?? null,
+        fallbackCount: input.fallbackCount,
+        latencyMs: input.latencyMs,
+        ttftMs: input.ttftMs,
+        inputTokens: input.usage?.inputTokens ?? 0,
+        outputTokens: input.usage?.outputTokens ?? 0,
+        cacheReadTokens: input.usage?.cacheReadTokens ?? 0,
+        cacheWriteTokens: input.usage?.cacheWriteTokens ?? 0,
+        costUsd: input.costUsd ?? 0,
+        source: params.usageSource ?? 'api',
+        createdAt: this.now(),
+      });
+    };
+
+    const fetchFn = this.fetchImpl ?? fetch;
+    let lastError: GatewayError | undefined;
+    let unsupportedError: GatewayError | undefined;
+    let lastProviderId = route.targets[0]?.providerId ?? 'gateway';
+    let lastModel = route.targets[0]?.model ?? params.requestedModel;
+    let lastCredentialLabel: string | null = null;
+
+    for (let targetIndex = 0; targetIndex < route.targets.length; targetIndex += 1) {
+      const target = route.targets[targetIndex];
+      if (!target) {
+        continue;
+      }
+      const providerConfig = snapshot.config.providers[target.providerId];
+      if (!providerConfig) {
+        continue;
+      }
+
+      const effectiveProvider = snapshot.providers?.get(target.providerId);
+      if (
+        !isProviderSupportedForResponses(
+          target.providerType,
+          target.providerId,
+          effectiveProvider?.presetId,
+        )
+      ) {
+        if (!unsupportedError) {
+          unsupportedError = new GatewayError({
+            message: `Provider "${target.providerId}" (${effectiveProvider?.presetId === 'host-cli-bridge' ? 'host-cli-bridge' : target.providerType}) does not support /v1/responses`,
+            status: 400,
+            type: 'invalid_request_error',
+            code: 'unsupported_provider_for_responses',
+            param: 'model',
+            failureKind: 'client_error',
+            providerId: target.providerId,
+            model: target.model,
+          });
+        }
+        continue;
+      }
+
+      const triedLabels = new Set<string>();
+      let serverErrorRetries = 0;
+
+      while (true) {
+        if (params.signal.aborted) {
+          recordUsage({
+            providerId: target.providerId,
+            resolvedModel: target.model,
+            credentialLabel: triedLabels.size === 0 ? null : lastCredentialLabel,
+            statusCode: 499,
+            errorCode: 'client_aborted',
+            fallbackCount: targetIndex,
+            latencyMs: this.now() - startedAtMs,
+            ttftMs: null,
+          });
+          throw createClientAbortError(target.providerId, target.model);
+        }
+
+        const credential = snapshot.keyPool.acquireKey(target.providerId, triedLabels);
+        if (!credential) {
+          if (triedLabels.size === 0) {
+            lastProviderId = target.providerId;
+            lastModel = target.model;
+            lastCredentialLabel = null;
+          }
+          if (!lastError) {
+            lastError = new GatewayError({
+              message: `No healthy API keys available for provider "${target.providerId}"`,
+              status: 503,
+              type: 'api_error',
+              code: 'no_available_keys',
+              failureKind: 'no_available_keys',
+              providerId: target.providerId,
+              model: target.model,
+            });
+          }
+          break;
+        }
+
+        triedLabels.add(credential.label);
+        lastProviderId = target.providerId;
+        lastModel = target.model;
+        lastCredentialLabel = credential.label;
+
+        const connectTimeoutMs = resolveProviderConnectTimeoutMs(
+          providerConfig,
+          snapshot.config.server,
+        );
+        const abortState = createAttemptAbortState(
+          params.signal,
+          connectTimeoutMs,
+          params.stream ? undefined : snapshot.config.server.requestTimeoutMs,
+        );
+        let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+        try {
+          const upstreamBody: Record<string, unknown> = {
+            ...params.rawPayload,
+            model: target.model,
+          };
+          const response = await fetchFn(buildOpenAIResponsesUrl(providerConfig.baseUrl), {
+            method: 'POST',
+            headers: buildOpenAIResponsesHeaders(providerConfig, credential.apiKey, params.stream),
+            body: JSON.stringify(upstreamBody),
+            signal: abortState.controller.signal,
+          });
+
+          abortState.clearConnectTimer();
+
+          if (!response.ok) {
+            const bodyText = await readTextCapped(response, MAX_ERROR_BODY_BYTES);
+            abortState.cleanup();
+            throw mapUpstreamHttpError({
+              status: response.status,
+              bodyText,
+              retryAfterHeader: response.headers.get('retry-after'),
+              providerId: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+            });
+          }
+
+          if (!params.stream) {
+            const rawBody = await response.text();
+            abortState.cleanup();
+
+            let parsedBody: unknown;
+            try {
+              parsedBody = JSON.parse(rawBody);
+            } catch (parseErr) {
+              throw new GatewayError({
+                message: 'Upstream returned invalid JSON response',
+                status: 502,
+                type: 'api_error',
+                code: 'upstream_invalid_json',
+                failureKind: 'server_error',
+                providerId: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+                cause: parseErr,
+              });
+            }
+
+            const latencyMs = this.now() - startedAtMs;
+            const usage = extractOpenAIResponsesNonStreamUsageFromParsed(parsedBody);
+            const costUsd = usage
+              ? this.pricing.calculateCost(target.providerType, target.model, usage)
+              : 0;
+            snapshot.keyPool.recordSuccess(target.providerId, credential.label);
+            recordUsage({
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              statusCode: 200,
+              fallbackCount: targetIndex,
+              latencyMs,
+              ttftMs: latencyMs,
+              usage,
+              costUsd,
+            });
+
+            return {
+              mode: 'passthrough_json',
+              rawBody,
+              contentType: response.headers.get('content-type') ?? 'application/json',
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              fallbackCount: targetIndex,
+              latencyMs,
+              costUsd,
+            };
+          }
+
+          if (!response.body) {
+            abortState.cleanup();
+            throw new GatewayError({
+              message: 'Upstream returned an empty streaming response body',
+              status: 502,
+              type: 'api_error',
+              code: 'upstream_empty_body',
+              failureKind: 'server_error',
+              providerId: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+            });
+          }
+
+          reader = response.body.getReader();
+          const firstChunk = await reader.read();
+          if (firstChunk.done) {
+            throw new GatewayError({
+              message: 'Upstream closed stream before emitting any events',
+              status: 502,
+              type: 'api_error',
+              code: 'upstream_empty_stream',
+              failureKind: 'server_error',
+              providerId: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+            });
+          }
+
+          const tap = new OpenAIResponsesSseUsageTap();
+          const firstChunkAtMs = this.now();
+          tap.feed(firstChunk.value, firstChunkAtMs);
+
+          if (tap.sawError && !tap.sawResponseCreated && !tap.sawContent) {
+            throw mapOpenAIResponsesErrorPayload(
+              tap.errorPayload ?? {},
+              target.providerId,
+              target.model,
+              credential.label,
+            );
+          }
+
+          // First-byte boundary crossed: NEVER retry or fallback past this point.
+          const committedReader = reader;
+          const committedAbortState = abortState;
+          const committedKeyPool = snapshot.keyPool;
+          const committedProviderId = target.providerId;
+          const committedProviderType = target.providerType;
+          const committedModel = target.model;
+          const committedLabel = credential.label;
+          const committedFallbackCount = targetIndex;
+          const getNow = this.now;
+          const updateKeyPoolWithError = (
+            pool: KeyPool,
+            provId: string,
+            label: string,
+            err: GatewayError,
+            kind: string,
+          ): void => {
+            this.updateKeyPoolOnError(pool, provId, label, err, kind);
+          };
+          const encoder = new TextEncoder();
+
+          let firstChunkEmitted = false;
+          let completedCleanly = false;
+          let statusCode = 200;
+          let errorCode: string | null = null;
+          let finalized = false;
+          let finalizePromise: Promise<void> | null = null;
+          let controllerClosed = false;
+
+          const finalize = (): Promise<void> => {
+            if (finalizePromise) {
+              return finalizePromise;
+            }
+            finalized = true;
+            params.signal.removeEventListener('abort', onClientAbort);
+
+            finalizePromise = (async () => {
+              committedAbortState.cleanup();
+              tap.finish(getNow());
+
+              try {
+                await committedReader.cancel();
+              } catch {
+                // Ignore cancel errors during teardown.
+              }
+              try {
+                committedReader.releaseLock();
+              } catch {
+                // Ignore already released lock.
+              }
+
+              if (tap.sawError && errorCode === null) {
+                statusCode = 502;
+                errorCode = 'upstream_stream_error';
+              }
+              if (completedCleanly && !params.signal.aborted && errorCode === null) {
+                committedKeyPool.recordSuccess(committedProviderId, committedLabel);
+              }
+              if ((!completedCleanly || params.signal.aborted) && errorCode === null) {
+                statusCode = 499;
+                errorCode = 'client_aborted';
+              }
+
+              const latencyMs = getNow() - startedAtMs;
+              const ttftMs = (tap.firstTokenAtMs ?? firstChunkAtMs) - startedAtMs;
+              const costUsd = tap.usage
+                ? this.pricing.calculateCost(committedProviderType, committedModel, tap.usage)
+                : 0;
+
+              recordUsage({
+                providerId: committedProviderId,
+                resolvedModel: committedModel,
+                credentialLabel: committedLabel,
+                statusCode,
+                errorCode,
+                fallbackCount: committedFallbackCount,
+                latencyMs,
+                ttftMs,
+                usage: tap.usage,
+                costUsd,
+              });
+            })();
+
+            return finalizePromise;
+          };
+
+          const onClientAbort = (): void => {
+            if (!completedCleanly && errorCode === null) {
+              statusCode = 499;
+              errorCode = 'client_aborted';
+            }
+            void finalize();
+          };
+
+          params.signal.addEventListener('abort', onClientAbort, { once: true });
+          if (params.signal.aborted) {
+            onClientAbort();
+          }
+
+          const body = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              if (controllerClosed || finalized) {
+                if (!controllerClosed) {
+                  controllerClosed = true;
+                  controller.close();
+                }
+                return;
+              }
+              if (params.signal.aborted) {
+                controllerClosed = true;
+                await finalize();
+                controller.close();
+                return;
+              }
+
+              if (!firstChunkEmitted) {
+                firstChunkEmitted = true;
+                controller.enqueue(firstChunk.value);
+                return;
+              }
+
+              try {
+                const step = await committedReader.read();
+                if (params.signal.aborted) {
+                  controllerClosed = true;
+                  await finalize();
+                  controller.close();
+                  return;
+                }
+                if (step.done) {
+                  completedCleanly = true;
+                  controllerClosed = true;
+                  await finalize();
+                  controller.close();
+                  return;
+                }
+                tap.feed(step.value, getNow());
+                controller.enqueue(step.value);
+              } catch (streamError) {
+                if (controllerClosed) {
+                  return;
+                }
+                controllerClosed = true;
+                if (isClientAbortError(streamError, params.signal)) {
+                  statusCode = 499;
+                  errorCode = 'client_aborted';
+                  await finalize();
+                  controller.close();
+                  return;
+                }
+
+                const normalized = normalizeTransportError(
+                  streamError,
+                  params.signal,
+                  committedAbortState.didTimeout(),
+                  committedProviderId,
+                  committedModel,
+                  committedLabel,
+                );
+                statusCode = normalized.status;
+                errorCode = normalized.code;
+                const errDecision = classifyRetryability(normalized, params.signal);
+                updateKeyPoolWithError(
+                  committedKeyPool,
+                  committedProviderId,
+                  committedLabel,
+                  normalized,
+                  errDecision.failureKind,
+                );
+                await finalize();
+                const errFrame = `event: error\ndata: ${JSON.stringify(
+                  toOpenAIErrorPayload(normalized),
+                )}\n\n`;
+                controller.enqueue(encoder.encode(errFrame));
+                controller.close();
+              }
+            },
+            async cancel() {
+              controllerClosed = true;
+              if (!completedCleanly && errorCode === null) {
+                statusCode = 499;
+                errorCode = 'client_aborted';
+              }
+              await finalize();
+            },
+          });
+
+          return {
+            mode: 'passthrough_stream',
+            body,
+            providerId: committedProviderId,
+            resolvedModel: committedModel,
+            credentialLabel: committedLabel,
+            fallbackCount: committedFallbackCount,
+          };
+        } catch (error) {
+          if (reader) {
+            try {
+              await reader.cancel();
+            } catch {
+              // Ignore cancel errors during pre-first-byte retry.
+            }
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore already released lock.
+            }
+          }
+          abortState.cleanup();
+
+          const normalized = normalizeTransportError(
+            error,
+            params.signal,
+            abortState.didTimeout(),
+            target.providerId,
+            target.model,
+            credential.label,
+          );
+          const decision = classifyRetryability(normalized, params.signal);
+          if (decision.failureKind === 'client_abort') {
+            recordUsage({
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              statusCode: 499,
+              errorCode: 'client_aborted',
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw createClientAbortError(target.providerId, target.model);
+          }
+
+          lastError = normalized;
+          this.updateKeyPoolOnError(
+            snapshot.keyPool,
+            target.providerId,
+            credential.label,
+            normalized,
+            decision.failureKind,
+          );
+
+          if (!decision.retryable) {
+            recordUsage({
+              providerId: target.providerId,
+              resolvedModel: target.model,
+              credentialLabel: credential.label,
+              statusCode: normalized.status,
+              errorCode: normalized.code,
+              fallbackCount: targetIndex,
+              latencyMs: this.now() - startedAtMs,
+              ttftMs: null,
+            });
+            throw normalized;
+          }
+
+          this.logger.warn('upstream_openai_responses_passthrough_failed_retrying', {
+            requestId: params.requestId,
+            providerId: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            failureKind: decision.failureKind,
+            statusCode: normalized.upstreamStatus ?? normalized.status,
+            fallbackCount: targetIndex,
+          });
+
+          if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
+            if (serverErrorRetries >= decision.maxSameProviderRetries) {
+              break;
+            }
+            serverErrorRetries += 1;
+          }
+        }
+      }
+    }
+
+    if (!lastError && unsupportedError) {
+      recordUsage({
+        providerId: unsupportedError.providerId ?? lastProviderId,
+        resolvedModel: unsupportedError.model ?? lastModel,
+        credentialLabel: null,
+        statusCode: unsupportedError.status,
+        errorCode: unsupportedError.code,
+        fallbackCount: Math.max(0, route.targets.length - 1),
+        latencyMs: this.now() - startedAtMs,
+        ttftMs: null,
+      });
+      throw unsupportedError;
+    }
+
+    const finalError = this.buildExhaustedError(lastError, route.targets.length);
+    recordUsage({
+      providerId: lastProviderId,
+      resolvedModel: lastModel,
+      credentialLabel: lastCredentialLabel,
+      statusCode: finalError.status,
+      errorCode: finalError.code,
+      fallbackCount: Math.max(0, route.targets.length - 1),
+      latencyMs: this.now() - startedAtMs,
+      ttftMs: null,
+    });
+    throw finalError;
   }
 
   private wrapCommittedStream(args: {

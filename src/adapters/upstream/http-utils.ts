@@ -72,10 +72,17 @@ export interface AttemptAbortState {
   cleanup: () => void;
 }
 
+export function resolveProviderConnectTimeoutMs(
+  providerConfig: { timeoutMs?: number | null },
+  serverConfig: { connectTimeoutMs: number },
+): number {
+  return providerConfig.timeoutMs ?? serverConfig.connectTimeoutMs;
+}
+
 export function createAttemptAbortState(
   clientSignal: AbortSignal,
   connectTimeoutMs: number,
-  requestTimeoutMs: number,
+  requestTimeoutMs?: number,
 ): AttemptAbortState {
   const controller = new AbortController();
   let timedOut = false;
@@ -95,11 +102,15 @@ export function createAttemptAbortState(
   }, connectTimeoutMs);
   connectTimer.unref();
 
-  const requestTimer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(new Error(`Upstream request timeout after ${requestTimeoutMs}ms`));
-  }, requestTimeoutMs);
-  requestTimer.unref();
+  let requestTimer: ReturnType<typeof setTimeout> | undefined;
+  if (requestTimeoutMs !== undefined && requestTimeoutMs > 0) {
+    const effectiveRequestTimeoutMs = Math.max(requestTimeoutMs, connectTimeoutMs);
+    requestTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`Upstream request timeout after ${effectiveRequestTimeoutMs}ms`));
+    }, effectiveRequestTimeoutMs);
+    requestTimer.unref();
+  }
 
   let connectCleared = false;
   const clearConnectTimer = (): void => {
@@ -111,7 +122,9 @@ export function createAttemptAbortState(
 
   const cleanup = (): void => {
     clearConnectTimer();
-    clearTimeout(requestTimer);
+    if (requestTimer !== undefined) {
+      clearTimeout(requestTimer);
+    }
     clientSignal.removeEventListener('abort', onClientAbort);
   };
 

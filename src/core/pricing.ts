@@ -15,6 +15,24 @@ export interface PricingRule {
 
 export const DEFAULT_MODEL_PRICING: readonly PricingRule[] = [
   // OpenAI
+  // Reference / estimated USD per 1M token pricing for newer GPT-6 series models
+  // (aligned with OpenAI flagship reasoning tier; override in SQLite model_pricing if billing differs)
+  {
+    providerType: 'openai',
+    modelPattern: 'gpt-6.1-sol',
+    inputPer1mUsd: 2.5,
+    outputPer1mUsd: 15.0,
+    cacheReadPer1mUsd: 0.25,
+    cacheWritePer1mUsd: 0,
+  },
+  {
+    providerType: 'openai',
+    modelPattern: 'gpt-6-luna',
+    inputPer1mUsd: 2.0,
+    outputPer1mUsd: 12.0,
+    cacheReadPer1mUsd: 0.2,
+    cacheWritePer1mUsd: 0,
+  },
   {
     providerType: 'openai',
     modelPattern: 'gpt-4.1',

@@ -13,6 +13,7 @@ import {
 import { extractWhitelistedAnthropicHeaders } from '../core/anthropic-passthrough.js';
 import { GatewayError } from '../core/errors.js';
 import type { GatewayExecutor } from '../core/executor.js';
+import { validateOpenAIResponsesRequest } from '../core/openai-responses-passthrough.js';
 import type { GatewayRouter } from '../core/router.js';
 import type { GatewayRuntime } from '../core/runtime.js';
 import type { AppDatabase } from '../db/client.js';
@@ -212,6 +213,83 @@ export function createV1Routes(options: V1RoutesOptions): Hono<{ Variables: Gate
           message: error.message,
           type: error.type,
           code: error.code,
+        });
+      }
+
+      if (c.req.raw.signal.aborted) {
+        return new Response(null, { status: 499 });
+      }
+
+      throw error;
+    }
+  });
+
+  v1.post('/responses', async (c) => {
+    const requestId = c.get('requestId');
+    const virtualKey = c.get('virtualKey');
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return sendErrorResponse(c, 400, {
+        message: 'Invalid JSON request body',
+        type: 'invalid_request_error',
+        code: 'invalid_json',
+      });
+    }
+
+    try {
+      const parsed = validateOpenAIResponsesRequest(rawBody);
+
+      const result = await options.executor.executeOpenAIResponses({
+        requestId,
+        requestedModel: parsed.requestedModel,
+        rawPayload: parsed.rawPayload,
+        stream: parsed.stream,
+        virtualKey,
+        signal: c.req.raw.signal,
+      });
+
+      if (result.mode === 'passthrough_json') {
+        return new Response(result.rawBody, {
+          status: 200,
+          headers: {
+            'Content-Type': result.contentType,
+            'X-Request-Id': requestId,
+            'X-Gateway-Provider': result.providerId,
+            'X-Gateway-Model': result.resolvedModel,
+            'X-Gateway-Fallback-Count': String(result.fallbackCount),
+          },
+        });
+      }
+
+      return new Response(result.body, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+          'X-Request-Id': requestId,
+          'X-Gateway-Provider': result.providerId,
+          'X-Gateway-Model': result.resolvedModel,
+          'X-Gateway-Fallback-Count': String(result.fallbackCount),
+        },
+      });
+    } catch (error) {
+      if (error instanceof GatewayError) {
+        if (error.failureKind === 'client_abort' || c.req.raw.signal.aborted) {
+          return new Response(null, { status: 499 });
+        }
+        if (error.status === 429 && error.retryAfterMs !== undefined) {
+          c.header('Retry-After', String(Math.max(1, Math.ceil(error.retryAfterMs / 1000))));
+        }
+        return sendErrorResponse(c, error.status, {
+          message: error.message,
+          type: error.type,
+          code: error.code,
+          param: error.param,
         });
       }
 

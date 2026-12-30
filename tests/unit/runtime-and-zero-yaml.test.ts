@@ -63,7 +63,7 @@ describe('zero-YAML boot, DB-over-YAML merge, atomic hot-reload & key hints', ()
     expect(defaults).toEqual({
       server: {
         requestTimeoutMs: 120000,
-        connectTimeoutMs: 15000,
+        connectTimeoutMs: 60000,
         defaultMaxTokens: 4096,
       },
       resilience: {

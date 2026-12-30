@@ -16,6 +16,7 @@ import {
   mergeHeaders,
   normalizeTransportError,
   readTextCapped,
+  resolveProviderConnectTimeoutMs,
 } from './http-utils.js';
 import { parseSseStream } from './sse-parser.js';
 import type { UpstreamAdapter, UpstreamAdapterContext } from './types.js';
@@ -162,13 +163,21 @@ function serializeMessages(messages: CanonicalMessage[]): Array<Record<string, u
 }
 
 const MAX_COMPLETION_TOKENS_MODEL_RE = /^(o[1-9](?:[-.]|$)|gpt-(?:[5-9]|[1-9]\d+)(?:[-.]|$))/i;
+const AUTO_NONE_REASONING_EFFORT_MODEL_RE = /^gpt-(?:[5-9]|[1-9]\d+)(?:[-.]|$)/i;
+
+function normalizeModelName(model: string): string {
+  return model.trim().replace(/^(?:[^/]+\/)+/, '');
+}
 
 function shouldUseMaxCompletionTokens(model: string, providerType: ProviderType): boolean {
   if (providerType === 'openai') {
     return true;
   }
-  const normalizedModel = model.trim().replace(/^(?:[^/]+\/)+/, '');
-  return MAX_COMPLETION_TOKENS_MODEL_RE.test(normalizedModel);
+  return MAX_COMPLETION_TOKENS_MODEL_RE.test(normalizeModelName(model));
+}
+
+function shouldAutoDisableReasoningForTools(model: string): boolean {
+  return AUTO_NONE_REASONING_EFFORT_MODEL_RE.test(normalizeModelName(model));
 }
 
 export function buildOpenAIRequestBody(
@@ -236,6 +245,16 @@ export function buildOpenAIRequestBody(
     } else {
       body.response_format = { type: request.responseFormat.type };
     }
+  }
+
+  if (request.reasoningEffort !== undefined) {
+    body.reasoning_effort = request.reasoningEffort;
+  } else if (
+    request.tools &&
+    request.tools.length > 0 &&
+    shouldAutoDisableReasoningForTools(request.model)
+  ) {
+    body.reasoning_effort = 'none';
   }
 
   if (request.stream && (providerConfig.supportsStreamIncludeUsage ?? true)) {
@@ -351,7 +370,7 @@ function parseNonStreamResponse(
   };
 }
 
-function parseSseErrorPayload(
+export function parseOpenAISseErrorPayload(
   payload: Record<string, unknown>,
   providerId: string,
   model: string,
@@ -478,9 +497,10 @@ export class OpenAIUpstreamAdapter implements UpstreamAdapter {
     }
 
     const fetchFn = ctx.fetchImpl ?? fetch;
+    const connectTimeoutMs = resolveProviderConnectTimeoutMs(ctx.providerConfig, ctx.serverConfig);
     const abortState = createAttemptAbortState(
       ctx.signal,
-      ctx.serverConfig.connectTimeoutMs,
+      connectTimeoutMs,
       ctx.serverConfig.requestTimeoutMs,
     );
 
@@ -556,11 +576,8 @@ export class OpenAIUpstreamAdapter implements UpstreamAdapter {
     }
 
     const fetchFn = ctx.fetchImpl ?? fetch;
-    const abortState = createAttemptAbortState(
-      ctx.signal,
-      ctx.serverConfig.connectTimeoutMs,
-      ctx.serverConfig.requestTimeoutMs,
-    );
+    const connectTimeoutMs = resolveProviderConnectTimeoutMs(ctx.providerConfig, ctx.serverConfig);
+    const abortState = createAttemptAbortState(ctx.signal, connectTimeoutMs);
 
     let response: Response;
     try {
@@ -669,7 +686,7 @@ export class OpenAIUpstreamAdapter implements UpstreamAdapter {
           }
 
           if (frame.event === 'error' || isRecord(parsed.error)) {
-            throw parseSseErrorPayload(parsed, providerId, requestModel, credentialLabel);
+            throw parseOpenAISseErrorPayload(parsed, providerId, requestModel, credentialLabel);
           }
 
           if (!started) {

@@ -30,7 +30,7 @@ describe('config loader', () => {
     const config = loadGatewayConfig(EXAMPLE_CONFIG_PATH, mockEnv);
 
     expect(config.server.requestTimeoutMs).toBe(120000);
-    expect(config.server.connectTimeoutMs).toBe(15000);
+    expect(config.server.connectTimeoutMs).toBe(60000);
     expect(config.server.defaultMaxTokens).toBe(4096);
     expect(config.resilience.rateLimitCooldownMs).toBe(30000);
     expect(config.resilience.maxCooldownMs).toBe(300000);
@@ -106,7 +106,7 @@ providers:
 
     expect(config.server).toEqual({
       requestTimeoutMs: 120000,
-      connectTimeoutMs: 15000,
+      connectTimeoutMs: 60000,
       defaultMaxTokens: 4096,
     });
     expect(config.resilience).toEqual({
@@ -192,6 +192,35 @@ providers:
     } catch (error) {
       expect(error).toBeInstanceOf(ConfigError);
       expect((error as Error).message).not.toContain(secret);
+    }
+  });
+
+  it('validates optional per-provider timeoutMs in YAML config', () => {
+    const valid = parseGatewayConfigYaml(`
+providers:
+  bridge:
+    type: openai_compat
+    baseUrl: http://127.0.0.1:8790/v1
+    timeoutMs: 120000
+    keys:
+      - label: local
+        apiKey: local-key
+`);
+    expect(valid.providers.bridge?.timeoutMs).toBe(120000);
+
+    for (const badTimeout of [0, -100, 999, 600001, 1500.5]) {
+      expect(() =>
+        parseGatewayConfigYaml(`
+providers:
+  bad:
+    type: openai
+    baseUrl: https://api.openai.com/v1
+    timeoutMs: ${badTimeout}
+    keys:
+      - label: k1
+        apiKey: k1
+`),
+      ).toThrow(ConfigError);
     }
   });
 

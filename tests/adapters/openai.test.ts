@@ -713,4 +713,109 @@ describe('OpenAI inbound & upstream adapters (golden fixtures)', () => {
     expect(noMaxBody.max_completion_tokens).toBeUndefined();
     expect(noMaxBody.max_tokens).toBeUndefined();
   });
+
+  it('forwards explicit reasoning_effort and auto-sets reasoning_effort=none only for gpt-5+/gpt-6+ models with tools', () => {
+    const sampleTools = [
+      {
+        name: 'read_file',
+        description: 'Read a file from disk',
+        inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+      },
+    ];
+    const compatProvider: ProviderConfig = {
+      type: 'openai_compat',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      supportsStreamIncludeUsage: true,
+      keys: [{ label: 'compat', apiKey: 'sk-compat' }],
+    };
+
+    // 1. Inbound parsing preserves valid reasoning_effort values and rejects invalid ones
+    for (const effort of ['none', 'minimal', 'low', 'medium', 'high'] as const) {
+      const parsed = parseOpenAIChatRequest(
+        {
+          model: 'gpt-6-luna',
+          messages: [{ role: 'user', content: 'hi' }],
+          reasoning_effort: effort,
+        },
+        `req-re-${effort}`,
+      );
+      expect(parsed.canonicalRequest.reasoningEffort).toBe(effort);
+    }
+
+    expect(() =>
+      parseOpenAIChatRequest(
+        {
+          model: 'gpt-6-luna',
+          messages: [{ role: 'user', content: 'hi' }],
+          reasoning_effort: 'extreme',
+        },
+        'req-re-invalid',
+      ),
+    ).toThrow(GatewayError);
+
+    // 2. Explicit client reasoning_effort is preserved verbatim (with or without tools)
+    const explicitBody = buildOpenAIRequestBody(
+      {
+        requestId: 'req-re-explicit',
+        model: 'gpt-6-luna',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        tools: sampleTools,
+        reasoningEffort: 'high',
+        stream: false,
+      },
+      OPENAI_PROVIDER,
+    );
+    expect(explicitBody.reasoning_effort).toBe('high');
+
+    // 3. No reasoning_effort + no tools -> does NOT auto-add reasoning_effort
+    for (const model of ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-5']) {
+      const noToolsBody = buildOpenAIRequestBody(
+        {
+          requestId: `req-no-tools-${model}`,
+          model,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          stream: false,
+        },
+        OPENAI_PROVIDER,
+      );
+      expect(noToolsBody.reasoning_effort).toBeUndefined();
+    }
+
+    // 4. No reasoning_effort + tools + gpt-5+/gpt-6+ -> auto-sets reasoning_effort='none'
+    for (const [model, provider] of [
+      ['gpt-6-luna', OPENAI_PROVIDER],
+      ['gpt-6.1-sol', OPENAI_PROVIDER],
+      ['gpt-5', OPENAI_PROVIDER],
+      ['gpt-5-mini', OPENAI_PROVIDER],
+      ['openai/gpt-6-luna', compatProvider],
+      ['openai/gpt-6.1-sol', compatProvider],
+    ] as const) {
+      const autoBody = buildOpenAIRequestBody(
+        {
+          requestId: `req-auto-${model}`,
+          model,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          tools: sampleTools,
+          stream: false,
+        },
+        provider,
+      );
+      expect(autoBody.reasoning_effort).toBe('none');
+    }
+
+    // 5. No reasoning_effort + tools + non-gpt-5+/6+ models (gpt-4.1, gpt-4o, o1, o3, o4-mini) -> does NOT auto-add
+    for (const model of ['gpt-4.1', 'gpt-4o', 'o1', 'o3', 'o3-mini', 'o4-mini', 'llama3']) {
+      const legacyBody = buildOpenAIRequestBody(
+        {
+          requestId: `req-legacy-${model}`,
+          model,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          tools: sampleTools,
+          stream: false,
+        },
+        OPENAI_PROVIDER,
+      );
+      expect(legacyBody.reasoning_effort).toBeUndefined();
+    }
+  });
 });

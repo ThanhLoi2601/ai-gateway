@@ -224,4 +224,93 @@ describe('v1.0 -> v1.1 SQLite migrations and reserved playground key', () => {
       expect(listed.map((k) => k.id)).toEqual(['vk-legacy']);
     });
   });
+
+  it('upgrades an existing v1.1 DB (without timeout_ms) idempotently while preserving providers rows', () => {
+    const dir = createTempDir('ai-gateway-mig-timeout-upgrade-');
+    const v11Folder = path.join(dir, 'v11-drizzle');
+    const v11MetaFolder = path.join(v11Folder, 'meta');
+    const fullMigrationsFolder = resolveMigrationsFolder();
+
+    const fsPromises = import('node:fs');
+    return fsPromises.then(({ mkdirSync, writeFileSync }) => {
+      mkdirSync(v11MetaFolder, { recursive: true });
+      const journal = JSON.parse(
+        readFileSync(path.join(fullMigrationsFolder, 'meta', '_journal.json'), 'utf8'),
+      ) as {
+        version: string;
+        dialect: string;
+        entries: Array<{ idx: number; tag: string }>;
+      };
+      const v11Entries = journal.entries.filter((entry) => entry.idx <= 2);
+      for (const entry of v11Entries) {
+        copyFileSync(
+          path.join(fullMigrationsFolder, `${entry.tag}.sql`),
+          path.join(v11Folder, `${entry.tag}.sql`),
+        );
+      }
+      writeFileSync(
+        path.join(v11MetaFolder, '_journal.json'),
+        JSON.stringify({ ...journal, entries: v11Entries }, null, 2),
+        'utf8',
+      );
+
+      const conn = createDatabase(path.join(dir, 'v11.sqlite'));
+      openConns.push(conn);
+
+      migrate(conn.db, { migrationsFolder: v11Folder });
+
+      const now = 1_736_000_000_000;
+      conn.sqlite
+        .prepare(
+          'INSERT INTO providers (id, display_name, type, base_url, supports_stream_include_usage, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          'legacy-openai',
+          'Legacy OpenAI',
+          'openai',
+          'https://api.openai.com/v1',
+          1,
+          1,
+          now,
+          now,
+        );
+
+      // Verify column does not exist before upgrade.
+      const beforeCols = (
+        conn.sqlite.prepare('PRAGMA table_info(providers)').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(beforeCols).not.toContain('timeout_ms');
+
+      // Apply full migrations twice to verify idempotency.
+      runMigrations(conn.db);
+      runMigrations(conn.db);
+
+      const afterCols = (
+        conn.sqlite.prepare('PRAGMA table_info(providers)').all() as Array<{ name: string }>
+      ).map((c) => c.name);
+      expect(afterCols).toContain('timeout_ms');
+
+      const preserved = conn.db
+        .select()
+        .from(providers)
+        .where(eq(providers.id, 'legacy-openai'))
+        .get();
+      expect(preserved).toMatchObject({
+        id: 'legacy-openai',
+        displayName: 'Legacy OpenAI',
+        baseUrl: 'https://api.openai.com/v1',
+        timeoutMs: null,
+      });
+
+      // Can update timeoutMs and insert new row with timeoutMs.
+      conn.db
+        .update(providers)
+        .set({ timeoutMs: 90000 })
+        .where(eq(providers.id, 'legacy-openai'))
+        .run();
+      expect(
+        conn.db.select().from(providers).where(eq(providers.id, 'legacy-openai')).get()?.timeoutMs,
+      ).toBe(90000);
+    });
+  });
 });

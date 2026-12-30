@@ -95,6 +95,7 @@ export interface ProviderPreset {
   type: ProviderType;
   baseUrl: string;
   supportsStreamIncludeUsage: boolean;
+  timeoutMs?: number;
   defaultHeaders?: Record<string, string>;
   note?: string;
 }
@@ -106,6 +107,7 @@ export interface ProviderItem {
   baseUrl: string;
   defaultHeaders: Record<string, string> | null;
   supportsStreamIncludeUsage: boolean;
+  timeoutMs: number | null;
   presetId: string | null;
   isActive: boolean;
   source: ConfigSource;
@@ -123,6 +125,7 @@ export interface CreateProviderPayload {
   baseUrl: string;
   defaultHeaders?: Record<string, string> | null;
   supportsStreamIncludeUsage?: boolean;
+  timeoutMs?: number | null;
   presetId?: string | null;
   isActive?: boolean;
 }
@@ -133,6 +136,7 @@ export interface PatchProviderPayload {
   baseUrl?: string;
   defaultHeaders?: Record<string, string> | null;
   supportsStreamIncludeUsage?: boolean;
+  timeoutMs?: number | null;
   presetId?: string | null;
   isActive?: boolean;
 }

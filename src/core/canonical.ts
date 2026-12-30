@@ -35,6 +35,8 @@ export type CanonicalResponseFormat =
   | { type: 'text' | 'json_object' }
   | { type: 'json_schema'; jsonSchema: Record<string, unknown> };
 
+export type CanonicalReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high';
+
 export interface CanonicalRequestMetadata {
   vendorExtensions?: Record<string, unknown>;
 }
@@ -51,6 +53,7 @@ export interface CanonicalRequest {
   maxTokens?: number;
   stopSequences?: string[];
   responseFormat?: CanonicalResponseFormat;
+  reasoningEffort?: CanonicalReasoningEffort;
   metadata?: CanonicalRequestMetadata;
 }
 

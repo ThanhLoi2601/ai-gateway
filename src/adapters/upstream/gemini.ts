@@ -16,6 +16,7 @@ import {
   mergeHeaders,
   normalizeTransportError,
   readTextCapped,
+  resolveProviderConnectTimeoutMs,
 } from './http-utils.js';
 import { parseSseStream } from './sse-parser.js';
 import type { UpstreamAdapter, UpstreamAdapterContext } from './types.js';
@@ -869,9 +870,10 @@ export class GeminiUpstreamAdapter implements UpstreamAdapter {
 
     const body = buildGeminiRequestBody({ ...request, stream: false });
     const fetchFn = ctx.fetchImpl ?? fetch;
+    const connectTimeoutMs = resolveProviderConnectTimeoutMs(ctx.providerConfig, ctx.serverConfig);
     const abortState = createAttemptAbortState(
       ctx.signal,
-      ctx.serverConfig.connectTimeoutMs,
+      connectTimeoutMs,
       ctx.serverConfig.requestTimeoutMs,
     );
 
@@ -949,11 +951,8 @@ export class GeminiUpstreamAdapter implements UpstreamAdapter {
 
     const requestBody = buildGeminiRequestBody({ ...request, stream: true });
     const fetchFn = ctx.fetchImpl ?? fetch;
-    const abortState = createAttemptAbortState(
-      ctx.signal,
-      ctx.serverConfig.connectTimeoutMs,
-      ctx.serverConfig.requestTimeoutMs,
-    );
+    const connectTimeoutMs = resolveProviderConnectTimeoutMs(ctx.providerConfig, ctx.serverConfig);
+    const abortState = createAttemptAbortState(ctx.signal, connectTimeoutMs);
 
     let response: Response;
     try {

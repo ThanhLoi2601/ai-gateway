@@ -6,6 +6,7 @@ export interface ProviderPreset {
   type: ProviderType;
   baseUrl: string;
   supportsStreamIncludeUsage: boolean;
+  timeoutMs?: number;
   defaultHeaders?: Record<string, string>;
   note?: string;
 }
@@ -88,6 +89,7 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
     type: 'openai_compat',
     baseUrl: 'http://127.0.0.1:8790/v1',
     supportsStreamIncludeUsage: true,
+    timeoutMs: 120000,
     note: 'Connect to packages/cli-bridge running on your host. Use http://host.docker.internal:8790/v1 when ai-gateway runs inside Docker.',
   },
 ];

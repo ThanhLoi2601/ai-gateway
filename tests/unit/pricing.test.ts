@@ -115,4 +115,49 @@ describe('PricingService', () => {
     });
     expect(openAiCost).toBe(6.0);
   });
+
+  it('includes reference pricing for gpt-6-luna and gpt-6.1-sol across openai and openai_compat', () => {
+    const service = new PricingService();
+
+    const lunaRule = service.findPricing('openai', 'gpt-6-luna');
+    expect(lunaRule).toMatchObject({
+      providerType: 'openai',
+      modelPattern: 'gpt-6-luna',
+      inputPer1mUsd: 2.0,
+      outputPer1mUsd: 12.0,
+      cacheReadPer1mUsd: 0.2,
+    });
+    expect(service.findPricing('openai', 'gpt-6-luna-2026-12')?.modelPattern).toBe('gpt-6-luna');
+    expect(service.findPricing('openai_compat', 'openai/gpt-6-luna')?.modelPattern).toBe(
+      'gpt-6-luna',
+    );
+
+    const solRule = service.findPricing('openai', 'gpt-6.1-sol');
+    expect(solRule).toMatchObject({
+      providerType: 'openai',
+      modelPattern: 'gpt-6.1-sol',
+      inputPer1mUsd: 2.5,
+      outputPer1mUsd: 15.0,
+      cacheReadPer1mUsd: 0.25,
+    });
+    expect(service.findPricing('openai', 'gpt-6.1-sol-2026-12')?.modelPattern).toBe('gpt-6.1-sol');
+
+    // Input: 1M - 200k cached = 800k * 2.5 = 2.0; cached: 200k * 0.25 = 0.05; output: 100k * 15 = 1.5 => 3.55
+    // reasoningTokens is already included in OpenAI output_tokens (must not double-count)
+    const solCost = service.calculateCost('openai', 'gpt-6.1-sol', {
+      inputTokens: 1_000_000,
+      outputTokens: 100_000,
+      cacheReadTokens: 200_000,
+      reasoningTokens: 40_000,
+    });
+    expect(solCost).toBe(3.55);
+
+    // Input: 500k - 100k cached = 400k * 2.0 = 0.8; cached: 100k * 0.2 = 0.02; output: 50k * 12 = 0.6 => 1.42
+    const lunaCost = service.calculateCost('openai', 'gpt-6-luna', {
+      inputTokens: 500_000,
+      outputTokens: 50_000,
+      cacheReadTokens: 100_000,
+    });
+    expect(lunaCost).toBe(1.42);
+  });
 });

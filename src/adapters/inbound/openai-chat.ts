@@ -110,6 +110,7 @@ export const openAIChatRequestSchema = z.object({
   max_completion_tokens: z.number().int().positive().optional(),
   stop: z.union([z.string(), z.array(z.string())]).optional(),
   response_format: responseFormatSchema.optional(),
+  reasoning_effort: z.enum(['none', 'minimal', 'low', 'medium', 'high']).optional(),
 });
 
 export interface ParsedOpenAIChatRequest {
@@ -287,6 +288,7 @@ export function parseOpenAIChatRequest(
     maxTokens: data.max_completion_tokens ?? data.max_tokens,
     stopSequences,
     responseFormat,
+    reasoningEffort: data.reasoning_effort,
   };
 
   return {

@@ -122,11 +122,21 @@ export const httpUrlSchema = z
     { message: 'baseUrl must use http:// or https:// protocol' },
   );
 
+export const PROVIDER_TIMEOUT_MIN_MS = 1000;
+export const PROVIDER_TIMEOUT_MAX_MS = 600000;
+
+export const providerTimeoutMsSchema = z
+  .number()
+  .int('timeoutMs must be an integer')
+  .min(PROVIDER_TIMEOUT_MIN_MS, `timeoutMs must be at least ${PROVIDER_TIMEOUT_MIN_MS}ms`)
+  .max(PROVIDER_TIMEOUT_MAX_MS, `timeoutMs must be at most ${PROVIDER_TIMEOUT_MAX_MS}ms`);
+
 export const providerConfigSchema = z.object({
   type: providerTypeSchema,
   baseUrl: httpUrlSchema,
   supportsStreamIncludeUsage: z.boolean().optional(),
   defaultHeaders: z.record(z.string(), z.string()).optional(),
+  timeoutMs: providerTimeoutMsSchema.optional(),
   keys: z.array(providerKeySchema).min(1),
 });
 
@@ -142,7 +152,7 @@ export const aliasConfigSchema = z.object({
 export const serverConfigSchema = z
   .object({
     requestTimeoutMs: z.number().int().positive().default(120000),
-    connectTimeoutMs: z.number().int().positive().default(15000),
+    connectTimeoutMs: z.number().int().positive().default(60000),
     defaultMaxTokens: z.number().int().positive().default(4096),
   })
   .default({});

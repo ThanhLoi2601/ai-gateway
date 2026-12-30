@@ -2,7 +2,7 @@
 # Every active env:VAR_NAME reference MUST be set in .env (remove or comment out unused providers).
 server:
   requestTimeoutMs: 120000
-  connectTimeoutMs: 15000
+  connectTimeoutMs: 60000
   defaultMaxTokens: 4096
 
 resilience:

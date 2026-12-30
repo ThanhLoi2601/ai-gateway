@@ -1,6 +1,17 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import type { CliDriverId } from '../core/types.js';
+
+function enforcePosixDirMode(dirPath: string): void {
+  if (process.platform === 'win32') {
+    return;
+  }
+  try {
+    chmodSync(dirPath, 0o700);
+  } catch {
+    // Ignore on filesystems that do not support POSIX permissions (e.g. FAT/WSL drvFS).
+  }
+}
 
 export function buildProfileEnv(driver: CliDriverId, profileDir: string): Record<string, string> {
   const resolved = path.resolve(profileDir);
@@ -39,9 +50,11 @@ export function buildProfileEnv(driver: CliDriverId, profileDir: string): Record
 export function ensureProfileDirectories(driver: CliDriverId, profileDir: string): void {
   const resolved = path.resolve(profileDir);
   mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  enforcePosixDirMode(resolved);
 
   const env = buildProfileEnv(driver, resolved);
   for (const dirPath of Object.values(env)) {
     mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+    enforcePosixDirMode(dirPath);
   }
 }

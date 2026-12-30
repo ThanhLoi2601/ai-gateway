@@ -1,0 +1,40 @@
+# Systemd service template for Host CLI Bridge (@ai-gateway/cli-bridge)
+#
+# Placeholders rendered by scripts/linux/install.sh:
+#   __INSTALL_DIR__   Absolute path to the ai-gateway repository
+#   __NODE_BIN__      Absolute path to the Node.js 22+ binary
+#   __NODE_BIN_DIR__  Directory containing __NODE_BIN__ (supports nvm/fnm/tarball)
+#   __USER__          Linux user running the service (stripped for --systemd-user)
+#   __HOME__          Home directory of __USER__
+#
+# System install:  /etc/systemd/system/cli-bridge.service
+# User install:    ~/.config/systemd/user/cli-bridge.service
+
+[Unit]
+Description=AI Gateway Host CLI Bridge Sidecar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__INSTALL_DIR__
+Environment=NODE_ENV=production
+Environment=HOME=__HOME__
+# Include managed CLI tools prefix (node_modules/.bin & POSIX bin/), user local bin,
+# global npm user bin, and Node bin dir so installed CLIs and #!/usr/bin/env node resolve.
+Environment=PATH=__HOME__/.ai-gateway/cli-tools/node_modules/.bin:__HOME__/.ai-gateway/cli-tools/bin:__HOME__/.local/bin:__HOME__/.npm-global/bin:__NODE_BIN_DIR__:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-__INSTALL_DIR__/.env
+ExecStart=__NODE_BIN__ __INSTALL_DIR__/packages/cli-bridge/dist/index.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

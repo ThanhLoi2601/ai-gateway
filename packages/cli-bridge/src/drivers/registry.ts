@@ -87,7 +87,7 @@ function isDriverId(value: string): value is CliDriverId {
 
 export class DriverRegistry {
   private readonly config: BridgeConfig;
-  private readonly toolsBinDir: string;
+  private readonly toolsBinDirs: readonly string[];
   private readonly drivers = new Map<CliDriverId, CliDriver>();
   private readonly availability = new Map<CliDriverId, CliAvailability>();
   private readonly modelCache = new Map<CliDriverId, ModelCacheEntry>();
@@ -97,7 +97,10 @@ export class DriverRegistry {
 
   constructor(options: DriverRegistryOptions) {
     this.config = options.config;
-    this.toolsBinDir = path.join(options.config.server.toolsDir, 'node_modules', '.bin');
+    this.toolsBinDirs = [
+      path.join(options.config.server.toolsDir, 'node_modules', '.bin'),
+      path.join(options.config.server.toolsDir, 'bin'),
+    ];
     this.baseEnv = options.baseEnv ?? process.env;
     this.now = options.now ?? (() => Date.now());
 
@@ -231,7 +234,7 @@ export class DriverRegistry {
       driverConfig.binaryPath,
       this.baseEnv,
       process.platform,
-      [this.toolsBinDir],
+      this.toolsBinDirs,
     );
     if (!resolvedPath) {
       this.availability.set(id, {

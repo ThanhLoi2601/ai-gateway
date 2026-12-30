@@ -13,3 +13,4 @@ data/
 .DS_Store
 packages/*/dist/
 packages/cli-bridge/cli-bridge.yaml
+.run/

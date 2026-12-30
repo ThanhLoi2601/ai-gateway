@@ -1,0 +1,37 @@
+# Systemd service template for Unified AI Provider (ai-gateway)
+#
+# Placeholders rendered by scripts/linux/install.sh:
+#   __INSTALL_DIR__   Absolute path to the ai-gateway repository
+#   __NODE_BIN__      Absolute path to the Node.js 22+ binary
+#   __NODE_BIN_DIR__  Directory containing __NODE_BIN__ (supports nvm/fnm/tarball)
+#   __USER__          Linux user running the service (stripped for --systemd-user)
+#   __HOME__          Home directory of __USER__
+#
+# System install:  /etc/systemd/system/ai-gateway.service
+# User install:    ~/.config/systemd/user/ai-gateway.service
+
+[Unit]
+Description=Unified AI Provider (AI Gateway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__INSTALL_DIR__
+Environment=NODE_ENV=production
+Environment=PATH=__NODE_BIN_DIR__:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-__INSTALL_DIR__/.env
+ExecStart=__NODE_BIN__ __INSTALL_DIR__/dist/index.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,13 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { removeDirWithRetry } from '../core/process-runner.js';
@@ -105,6 +113,17 @@ export function assertSafeProfileDir(profilesDir: string, profileDir: string): s
   return resolvedCandidate;
 }
 
+function enforcePosixMode(targetPath: string, mode: number): void {
+  if (process.platform === 'win32') {
+    return;
+  }
+  try {
+    chmodSync(targetPath, mode);
+  } catch {
+    // Ignore on filesystems without POSIX permission bits (e.g. FAT/WSL drvFS).
+  }
+}
+
 function isRetryableRenameError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null || !('code' in error)) {
     return false;
@@ -158,6 +177,7 @@ export class AccountStore {
 
   private persist(): void {
     mkdirSync(this.profilesDir, { recursive: true, mode: 0o700 });
+    enforcePosixMode(this.profilesDir, 0o700);
     const ordered = this.list();
     const payload = JSON.stringify({ version: 1, accounts: ordered }, null, 2);
     const tmpPath = path.join(
@@ -167,6 +187,7 @@ export class AccountStore {
 
     try {
       writeFileSync(tmpPath, `${payload}\n`, { encoding: 'utf8', mode: 0o600 });
+      enforcePosixMode(tmpPath, 0o600);
       let lastError: unknown;
       for (let attempt = 0; attempt < 5; attempt += 1) {
         try {
@@ -248,7 +269,11 @@ export class AccountStore {
       this.profilesDir,
       path.join(this.profilesDir, driver, id),
     );
+    const driverDir = path.dirname(profileDir);
     mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    enforcePosixMode(this.profilesDir, 0o700);
+    enforcePosixMode(driverDir, 0o700);
+    enforcePosixMode(profileDir, 0o700);
 
     const ts = this.now();
     const account: CliAccount = {

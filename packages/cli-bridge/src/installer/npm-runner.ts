@@ -1,4 +1,4 @@
-import { statSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import {
   type PreparedSpawnCommand,
@@ -12,7 +12,15 @@ export interface ResolveNpmInstallCommandOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   nodeExecPath?: string;
+  posixSystemCandidates?: readonly string[];
 }
+
+const DEFAULT_POSIX_NPM_CLI_CANDIDATES: readonly string[] = [
+  '/usr/share/nodejs/npm/bin/npm-cli.js',
+  '/usr/share/npm/bin/npm-cli.js',
+  '/usr/lib/node_modules/npm/bin/npm-cli.js',
+  '/usr/lib64/node_modules/npm/bin/npm-cli.js',
+];
 
 function isFile(filePath: string): boolean {
   try {
@@ -22,9 +30,24 @@ function isFile(filePath: string): boolean {
   }
 }
 
+function collectNodeExecDirs(nodeExecPath: string): string[] {
+  const dirs: string[] = [path.dirname(nodeExecPath)];
+  try {
+    const realExecDir = path.dirname(realpathSync(nodeExecPath));
+    if (!dirs.includes(realExecDir)) {
+      dirs.push(realExecDir);
+    }
+  } catch {
+    // Ignore when nodeExecPath is mocked or does not exist on disk.
+  }
+  return dirs;
+}
+
 export function findBundledNpmCliJs(
   nodeExecPath: string = process.execPath,
   env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  posixSystemCandidates: readonly string[] = DEFAULT_POSIX_NPM_CLI_CANDIDATES,
 ): string | null {
   const overridePath = env.CLI_BRIDGE_NPM_CLI_JS?.trim();
   if (overridePath) {
@@ -35,13 +58,29 @@ export function findBundledNpmCliJs(
     return resolved;
   }
 
-  const execDir = path.dirname(nodeExecPath);
-  const candidates = [
-    path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-    path.resolve(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-  ];
+  const candidates: string[] = [];
+  for (const execDir of collectNodeExecDirs(nodeExecPath)) {
+    candidates.push(
+      path.join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      path.resolve(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    );
+    if (platform !== 'win32') {
+      candidates.push(
+        path.resolve(execDir, '..', 'lib64', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      );
+    }
+  }
 
+  if (platform !== 'win32') {
+    candidates.push(...posixSystemCandidates);
+  }
+
+  const seen = new Set<string>();
   for (const candidate of candidates) {
+    if (seen.has(candidate)) {
+      continue;
+    }
+    seen.add(candidate);
     if (isFile(candidate)) {
       return candidate;
     }
@@ -58,7 +97,7 @@ export function resolveNpmInstallCommand(
   const nodeExecPath = options.nodeExecPath ?? process.execPath;
   const packageSpec = `${options.packageName}@latest`;
 
-  const npmCliJs = findBundledNpmCliJs(nodeExecPath, env);
+  const npmCliJs = findBundledNpmCliJs(nodeExecPath, env, platform, options.posixSystemCandidates);
   if (npmCliJs) {
     return {
       command: nodeExecPath,
@@ -78,10 +117,12 @@ export function resolveNpmInstallCommand(
   }
 
   // Fallback only when npm-cli.js is not found next to nodeExecPath.
+  // Search sibling Node bin dirs before PATH so nvm/fnm/tarball installs work under systemd.
   // Use `--prefix .` with cwd=toolsDir so all arguments remain 100% constant / safe
   // even when toolsDir contains spaces on Windows.
   const npmBinName = platform === 'win32' ? 'npm.cmd' : 'npm';
-  const npmBin = resolveExecutablePath(npmBinName, env, platform);
+  const nodeExecDirs = collectNodeExecDirs(nodeExecPath);
+  const npmBin = resolveExecutablePath(npmBinName, env, platform, nodeExecDirs);
   if (!npmBin) {
     throw new Error('Could not locate npm-cli.js or npm executable.');
   }

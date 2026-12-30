@@ -272,6 +272,10 @@ The 3-stage `Dockerfile` builds `web/dist` (`web-builder`), compiles the TypeScr
    docker compose exec ai-gateway node dist/cli/index.js usage --days 7
    ```
 
+### Linux Native Deployment & Operations (Multi-Distro)
+
+For full Linux installation & operations across **Ubuntu/Debian, Fedora/RHEL/Rocky, Arch, openSUSE, Alpine (non-systemd), WSL2, and headless VPS** — including `scripts/linux/` (`install.sh`, `start.sh`, `stop.sh`, `status.sh`, `update.sh`), production `deploy/systemd/` units, SSE-optimized `deploy/reverse-proxy/` templates (Caddy / Nginx), SSH tunnel access, and Docker-on-Linux + Host CLI Bridge setup — see **[docs/linux-deploy.md](docs/linux-deploy.md)**.
+
 ---
 
 ## 7. Security & Architecture Invariants

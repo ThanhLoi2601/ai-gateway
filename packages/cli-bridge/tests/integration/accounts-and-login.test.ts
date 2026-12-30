@@ -69,9 +69,21 @@ describe('cli-bridge multi-account CRUD, profile isolation & interactive login',
     });
     config.server.port = 0;
 
+    const cleanBaseEnv: NodeJS.ProcessEnv = { ...process.env, ...extraEnv };
+    for (const key of [
+      'CLAUDE_CONFIG_DIR',
+      'CODEX_HOME',
+      'GEMINI_CLI_HOME',
+      'XDG_DATA_HOME',
+      'XDG_CONFIG_HOME',
+      'XDG_STATE_HOME',
+    ]) {
+      delete cleanBaseEnv[key];
+    }
+
     const handle = await startBridgeServer({
       config,
-      baseEnv: { ...process.env, ...extraEnv },
+      baseEnv: cleanBaseEnv,
       registerSignalHandlers: false,
       logger: createBridgeLogger('error', [], () => {}),
       tempRootDir: rootDir,

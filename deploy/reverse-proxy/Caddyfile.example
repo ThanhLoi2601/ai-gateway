@@ -1,0 +1,42 @@
+# Caddy reverse proxy example for Unified AI Provider (AI Gateway)
+#
+# Caddy automatically provisions and renews Let's Encrypt HTTPS certificates.
+# Replace gateway.example.com with your domain pointed at this server,
+# copy to /etc/caddy/Caddyfile, and run: sudo systemctl reload caddy
+#
+# Keep ai-gateway bound to HOST=127.0.0.1 in .env when running behind Caddy.
+
+gateway.example.com {
+	# Security headers for the Web UI (/ui/) and API endpoints
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	# Allow large chat payloads / tool schemas (adjust if needed)
+	request_body {
+		max_size 16MB
+	}
+
+	reverse_proxy 127.0.0.1:8787 {
+		# CRITICAL for SSE streaming (/v1/chat/completions, /v1/messages,
+		# /admin/playground/chat, /admin/cli-bridge/*/stream):
+		# flush every chunk immediately with zero response buffering.
+		flush_interval -1
+
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 600s
+			read_timeout 600s
+			write_timeout 600s
+		}
+	}
+}

@@ -16,6 +16,9 @@ services:
     volumes:
       - ./config/gateway.yaml:/app/config/gateway.yaml:ro
       - ai_gateway_data:/app/data
+    # Maps host.docker.internal to the Linux host gateway so Docker/Podman on Linux
+    # can reach the native host cli-bridge (http://host.docker.internal:8790/v1)
+    # without breaking Docker Desktop on Windows/macOS.
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

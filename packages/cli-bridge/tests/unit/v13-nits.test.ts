@@ -71,11 +71,23 @@ describe('v1.3 PR 9 nit fixes', () => {
     const { rootDir, registry, store } = setupFixture();
     await registry.refreshAll();
     const account = store.create({ driver: 'agy', label: 'race-test' });
+    const cleanBaseEnv: NodeJS.ProcessEnv = { ...process.env, FAKE_CLI_ECHO_INPUT: '1' };
+    for (const key of [
+      'CLAUDE_CONFIG_DIR',
+      'CODEX_HOME',
+      'GEMINI_CLI_HOME',
+      'XDG_DATA_HOME',
+      'XDG_CONFIG_HOME',
+      'XDG_STATE_HOME',
+    ]) {
+      delete cleanBaseEnv[key];
+    }
+
     const manager = new LoginSessionManager({
       registry,
       store,
       tempRootDir: rootDir,
-      baseEnv: { ...process.env, FAKE_CLI_ECHO_INPUT: '1' },
+      baseEnv: cleanBaseEnv,
     });
 
     try {

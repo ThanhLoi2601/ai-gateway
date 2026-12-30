@@ -26,6 +26,14 @@ log_error() {
   printf '[ai-gateway] ERROR: %s\n' "$*" >&2
 }
 
+resolve_current_user() {
+  if [[ -n "${USER:-}" ]]; then
+    echo "$USER"
+  else
+    id -un
+  fi
+}
+
 detect_pkg_manager() {
   if command -v apt-get >/dev/null 2>&1; then
     echo "apt"
@@ -270,6 +278,12 @@ normalize_probe_host() {
   case "$host" in
     0.0.0.0|::|"[::]"|"")
       echo "127.0.0.1"
+      ;;
+    \[*\])
+      echo "$host"
+      ;;
+    *:*)
+      echo "[${host}]"
       ;;
     *)
       echo "$host"

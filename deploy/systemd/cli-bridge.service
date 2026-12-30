@@ -19,13 +19,13 @@ Wants=network-online.target
 Type=simple
 User=__USER__
 WorkingDirectory=__INSTALL_DIR__
-Environment=NODE_ENV=production
-Environment=HOME=__HOME__
+Environment="NODE_ENV=production"
+Environment="HOME=__HOME__"
 # Include managed CLI tools prefix (node_modules/.bin & POSIX bin/), user local bin,
 # global npm user bin, and Node bin dir so installed CLIs and #!/usr/bin/env node resolve.
-Environment=PATH=__HOME__/.ai-gateway/cli-tools/node_modules/.bin:__HOME__/.ai-gateway/cli-tools/bin:__HOME__/.local/bin:__HOME__/.npm-global/bin:__NODE_BIN_DIR__:/usr/local/bin:/usr/bin:/bin
+Environment="PATH=__HOME__/.ai-gateway/cli-tools/node_modules/.bin:__HOME__/.ai-gateway/cli-tools/bin:__HOME__/.local/bin:__HOME__/.npm-global/bin:__NODE_BIN_DIR__:/usr/local/bin:/usr/bin:/bin"
 EnvironmentFile=-__INSTALL_DIR__/.env
-ExecStart=__NODE_BIN__ __INSTALL_DIR__/packages/cli-bridge/dist/index.js
+ExecStart="__NODE_BIN__" "__INSTALL_DIR__/packages/cli-bridge/dist/index.js"
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15

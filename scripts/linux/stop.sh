@@ -74,11 +74,9 @@ stop_service() {
   log_info "Stopping ${name} (PID ${pid}) with SIGTERM (waiting up to ${TIMEOUT_SEC}s for graceful drain)..."
   kill -TERM "$pid" 2>/dev/null || true
 
-  local waited=0
-  local max_ticks=$((TIMEOUT_SEC * 4))
-  while is_pid_running "$pid" && (( waited < max_ticks )); do
+  local deadline=$((SECONDS + TIMEOUT_SEC))
+  while is_pid_running "$pid" && (( SECONDS < deadline )); do
     sleep_short
-    waited=$((waited + 1))
   done
 
   if is_pid_running "$pid"; then

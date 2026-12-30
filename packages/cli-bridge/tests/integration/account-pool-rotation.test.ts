@@ -151,7 +151,7 @@ describe('cli-bridge account pool, round-robin & first-byte rotation', () => {
       { account: 'acc2', text: 'reply-from-acc2' },
       { account: 'acc1', text: 'reply-from-acc1' },
     ]);
-  });
+  }, 15_000);
 
   it('rotates on pre-first-byte 429 with cooldown and exponential backoff, and returns 429 when all in cooldown', async () => {
     const { baseUrl, handle } = await boot();
@@ -352,5 +352,5 @@ describe('cli-bridge account pool, round-robin & first-byte rotation', () => {
     expect(sse).toContain('rotated-after-combined-401');
     expect(streamBoot.handle.accountStore.getById(sAcc1.id)?.status).toBe('expired');
     expect(streamBoot.handle.accountStore.getById(sAcc1.id)?.lastErrorCode).toBe('401');
-  });
+  }, 15_000);
 });

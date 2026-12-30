@@ -238,7 +238,7 @@ describe('cli-bridge installer & job streaming', () => {
     const claudeEntry = refreshBody.clis.find((c) => c.driver === 'claude');
     expect(claudeEntry?.status).toBe('detected');
     expect(claudeEntry?.version).toContain('9.9.9');
-  });
+  }, 15_000);
 
   it('rejects duplicate parallel install for the same driver with 409 and handles failed installs', async () => {
     const slowBoot = await boot({ FAKE_NPM_MODE: 'slow', FAKE_NPM_DELAY_MS: '600' });

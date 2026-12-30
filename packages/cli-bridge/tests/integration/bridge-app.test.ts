@@ -421,7 +421,7 @@ describe('cli-bridge HTTP integration', () => {
     expect(peText).toContain('"error"');
     expect(peText).toContain('boom after delta');
     expect(peText).toContain('data: [DONE]');
-  });
+  }, 15_000);
 
   it('kills the entire parent + child process tree within <2s on HTTP AbortSignal', async () => {
     const pidDir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-pid-'));

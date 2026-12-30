@@ -19,10 +19,10 @@ Wants=network-online.target
 Type=simple
 User=__USER__
 WorkingDirectory=__INSTALL_DIR__
-Environment=NODE_ENV=production
-Environment=PATH=__NODE_BIN_DIR__:/usr/local/bin:/usr/bin:/bin
+Environment="NODE_ENV=production"
+Environment="PATH=__NODE_BIN_DIR__:/usr/local/bin:/usr/bin:/bin"
 EnvironmentFile=-__INSTALL_DIR__/.env
-ExecStart=__NODE_BIN__ __INSTALL_DIR__/dist/index.js
+ExecStart="__NODE_BIN__" "__INSTALL_DIR__/dist/index.js"
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15

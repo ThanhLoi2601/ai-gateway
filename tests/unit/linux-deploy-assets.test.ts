@@ -73,6 +73,28 @@ describe('Linux deployment scripts, templates, LF endings, and core invariants',
     expect(install).toContain('chmod 600');
     expect(install).toContain('loginctl enable-linger');
     expect(install).toContain('scripts/linux/start.sh');
+    // B1: ownership alignment for non-root systemd system user
+    expect(install).toContain('chown "${target_user}:${target_group}" "$ENV_FILE"');
+    expect(install).toContain('chown -R "${target_user}:${target_group}" "${REPO_ROOT}/data"');
+    // B3: no bare $USER expansion under set -u; safe escaping for spaces & % specifiers
+    expect(install).not.toMatch(/(?<!SUDO_)\$USER\b/);
+    expect(install).toContain('resolve_current_user');
+    expect(install).toContain('.replaceAll("%", "%%")');
+    // B4: secrets generated inside Node, never passed via argv
+    expect(install).toContain('crypto.randomBytes(32).toString("hex")');
+    expect(install).not.toContain('"$admin_key"');
+    expect(install).not.toContain('"$enc_key"');
+    // Nit 2: strip network-online.target in user systemd units
+    expect(install).toContain('network-online\\.target');
+
+    const startSh = readFileSync(path.join(REPO_ROOT, 'scripts/linux/start.sh'), 'utf8');
+    const stopSh = readFileSync(path.join(REPO_ROOT, 'scripts/linux/stop.sh'), 'utf8');
+    const updateSh = readFileSync(path.join(REPO_ROOT, 'scripts/linux/update.sh'), 'utf8');
+    expect(startSh).toContain('--only-bridge');
+    expect(startSh).toContain('SECONDS');
+    expect(stopSh).toContain('SECONDS');
+    expect(updateSh).toContain('--only-bridge');
+    expect(updateSh).toContain('command -v sudo');
   });
 
   it('configures production-grade systemd unit templates and placeholders', () => {
@@ -93,6 +115,9 @@ describe('Linux deployment scripts, templates, LF endings, and core invariants',
       ]) {
         expect(content, `${relPath} missing ${required}`).toContain(required);
       }
+      // B3: ExecStart and Environment values must be quoted for paths containing spaces
+      expect(content).toMatch(/^ExecStart="__NODE_BIN__" "__INSTALL_DIR__\//m);
+      expect(content).toMatch(/^Environment="PATH=/m);
     }
 
     const bridgeUnit = readFileSync(
@@ -102,6 +127,7 @@ describe('Linux deployment scripts, templates, LF endings, and core invariants',
     expect(bridgeUnit).toContain('.ai-gateway/cli-tools/node_modules/.bin');
     expect(bridgeUnit).toContain('.ai-gateway/cli-tools/bin');
     expect(bridgeUnit).toContain('.local/bin');
+    expect(bridgeUnit).toContain('Environment="HOME=__HOME__"');
   });
 
   it('configures SSE-optimized Caddy & Nginx templates, .gitattributes, .gitignore, and docker-compose', () => {
@@ -120,6 +146,11 @@ describe('Linux deployment scripts, templates, LF endings, and core invariants',
     expect(nginx).toContain('proxy_read_timeout 600s;');
     expect(nginx).toContain('X-Accel-Buffering');
     expect(nginx).toContain('proxy_http_version 1.1;');
+    expect(nginx).toContain('http2 on;');
+    // B2: location / must NOT declare add_header, or Nginx drops all server-level security headers
+    const locationBlockMatch = nginx.match(/location\s+\/\s*\{([\s\S]*?)\n\s*\}/);
+    expect(locationBlockMatch).not.toBeNull();
+    expect(locationBlockMatch?.[1]).not.toMatch(/\badd_header\b/);
 
     const gitattributes = readFileSync(path.join(REPO_ROOT, '.gitattributes'), 'utf8');
     for (const rule of ['*.sh', '*.service', 'Caddyfile*', 'nginx.conf*']) {
@@ -132,7 +163,9 @@ describe('Linux deployment scripts, templates, LF endings, and core invariants',
     const compose = readFileSync(path.join(REPO_ROOT, 'docker-compose.yml'), 'utf8');
     expect(compose).toContain('host.docker.internal:host-gateway');
 
-    expect(existsSync(path.join(REPO_ROOT, 'docs/linux-deploy.md'))).toBe(true);
+    const linuxDoc = readFileSync(path.join(REPO_ROOT, 'docs/linux-deploy.md'), 'utf8');
+    expect(linuxDoc).toContain('TRUST_PROXY=true');
+    expect(linuxDoc).toContain('COOKIE_SECURE=true');
   });
 
   it('keeps core src/ completely free of child_process subprocesses', () => {

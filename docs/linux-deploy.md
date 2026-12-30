@@ -90,10 +90,15 @@ journalctl --user -u ai-gateway -f
 
 ### Option A2 — Systemd System Service (`/etc/systemd/system/`)
 
-Installs production-hardened unit files (`NoNewPrivileges=true`, `PrivateTmp=true`, `UMask=0077`, `TimeoutStopSec=15`, `Restart=on-failure`) rendered from `deploy/systemd/ai-gateway.service` and `deploy/systemd/cli-bridge.service`:
+Installs production-hardened unit files (`NoNewPrivileges=true`, `PrivateTmp=true`, `UMask=0077`, `TimeoutStopSec=15`, `Restart=on-failure`) rendered from `deploy/systemd/ai-gateway.service` and `deploy/systemd/cli-bridge.service`.
+
+Run as your normal user **without outer `sudo`** so dependencies, build artifacts, `data/`, and `.env` remain owned by your non-root account (`install.sh` invokes `sudo` only to install unit files and run `systemctl`):
 
 ```bash
-sudo ./scripts/linux/install.sh --systemd-system --user "$USER"
+./scripts/linux/install.sh --systemd-system
+
+# (Optional) If running from a root shell or targeting a dedicated non-root user:
+# sudo ./scripts/linux/install.sh --systemd-system --user ai-gateway
 
 # Inspect status & logs:
 sudo systemctl status ai-gateway cli-bridge
@@ -185,7 +190,18 @@ You can authenticate `codex`, `claude`, `gemini`, `opencode`, and `agy` without 
 
 ## 5. HTTPS Reverse Proxy (SSE-Optimized)
 
-When exposing the gateway on a domain, bind `ai-gateway` to loopback only (`HOST=127.0.0.1` in `.env`) and terminate TLS with Caddy or Nginx. Both sample configs disable response buffering so SSE streams (`/v1/chat/completions`, `/v1/messages`, Playground, CLI install/login logs) flush token-by-token immediately.
+When exposing the gateway on a domain, bind `ai-gateway` to loopback only (`HOST=127.0.0.1`) and enable proxy-aware security settings in `.env`:
+
+```env
+HOST=127.0.0.1
+TRUST_PROXY=true
+COOKIE_SECURE=true
+```
+
+- `TRUST_PROXY=true` ensures admin login rate limiting keys on the real client IP from `X-Forwarded-For` / `X-Real-IP` rather than bucketing all users under `127.0.0.1`.
+- `COOKIE_SECURE=true` marks the `ai_gw_session` admin cookie as `Secure` over HTTPS.
+
+Both sample configs disable response buffering so SSE streams (`/v1/chat/completions`, `/v1/messages`, Playground, CLI install/login logs) flush token-by-token immediately.
 
 ### Option 1 — Caddy (Automatic Let's Encrypt HTTPS)
 

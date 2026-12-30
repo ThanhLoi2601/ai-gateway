@@ -19,7 +19,7 @@ Usage: ./scripts/linux/install.sh [OPTIONS]
 
 Options:
   --systemd-user     Install & enable user-level systemd services (no root required)
-  --systemd-system   Install & enable system-level systemd services in /etc/systemd/system/ (requires root/sudo)
+  --systemd-system   Install & enable system-level systemd services in /etc/systemd/system/ (uses sudo)
   --user <name>      Linux user for --systemd-system (default: $SUDO_USER or current user)
   --no-bridge        Install/enable only ai-gateway (skip cli-bridge sidecar service)
   --non-interactive  Run without interactive prompts
@@ -84,21 +84,10 @@ check_native_build_tools() {
 
   if (( ${#missing[@]} > 0 )); then
     log_warn "Missing optional native build tools for better-sqlite3 fallback compilation: ${missing[*]}"
-    log_warn "If prebuilt binaries are unavailable for your libc/arch (e.g. Alpine musl), install them with:"
+    log_warn "If prebuilt binaries are unavailable for your libc/arch (e.g. exotic arch), install them with:"
     print_build_tools_hint "$pm"
   else
     log_ok "Native build toolchain detected (python3, make, g++/c++)"
-  fi
-}
-
-generate_hex_secret() {
-  if command -v node >/dev/null 2>&1; then
-    node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
-  elif command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 32
-  else
-    log_error "Cannot generate cryptographically secure secrets (need node or openssl)."
-    return 1
   fi
 }
 
@@ -119,16 +108,17 @@ bootstrap_env_file() {
     return 1
   fi
 
-  local admin_key enc_key
-  admin_key="$(generate_hex_secret)"
-  enc_key="$(generate_hex_secret)"
-
-  umask 077
-  cp "$example_file" "$ENV_FILE"
-  "$NODE_BIN" -e '
+  # Generate secrets directly inside Node (never via CLI argv / /proc/<pid>/cmdline)
+  # inside a subshell with umask 077 so umask never leaks to later steps.
+  (
+    umask 077
+    "$NODE_BIN" -e '
+const crypto = require("node:crypto");
 const fs = require("node:fs");
-const [envPath, adminKey, encKey] = process.argv.slice(1);
-let text = fs.readFileSync(envPath, "utf8");
+const [examplePath, envPath] = process.argv.slice(1);
+const adminKey = crypto.randomBytes(32).toString("hex");
+const encKey = crypto.randomBytes(32).toString("hex");
+let text = fs.readFileSync(examplePath, "utf8");
 const replaceOrAppend = (src, key, val) => {
   const re = new RegExp(`^${key}=.*$`, "m");
   if (re.test(src)) return src.replace(re, `${key}=${val}`);
@@ -137,7 +127,8 @@ const replaceOrAppend = (src, key, val) => {
 text = replaceOrAppend(text, "ADMIN_MASTER_KEY", adminKey);
 text = replaceOrAppend(text, "ENCRYPTION_MASTER_KEY", encKey);
 fs.writeFileSync(envPath, text, { encoding: "utf8", mode: 0o600 });
-' "$ENV_FILE" "$admin_key" "$enc_key"
+' "$example_file" "$ENV_FILE"
+  )
   chmod 600 "$ENV_FILE"
 
   log_ok "Created ${ENV_FILE} (chmod 600) with newly generated ADMIN_MASTER_KEY and ENCRYPTION_MASTER_KEY."
@@ -156,7 +147,7 @@ resolve_user_home() {
     home_dir="$(awk -F: -v u="$user" '$1 == u {print $6}' /etc/passwd 2>/dev/null || true)"
   fi
   if [[ -z "$home_dir" ]]; then
-    home_dir="$HOME"
+    home_dir="${HOME:-/root}"
   fi
   echo "$home_dir"
 }
@@ -171,26 +162,39 @@ render_systemd_unit() {
   "$NODE_BIN" -e '
 const fs = require("node:fs");
 const [tplPath, outPath, mode, installDir, nodeBin, nodeBinDir, user, home] = process.argv.slice(1);
-let content = fs.readFileSync(tplPath, "utf8");
-content = content
-  .replaceAll("__INSTALL_DIR__", installDir)
-  .replaceAll("__NODE_BIN__", nodeBin)
-  .replaceAll("__NODE_BIN_DIR__", nodeBinDir)
-  .replaceAll("__USER__", user)
-  .replaceAll("__HOME__", home);
+const escapePercent = (v) => v.replaceAll("%", "%%");
+const escapeQuoted = (v) => v.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("%", "%%");
+
+const replaceTokens = (line, esc) =>
+  line
+    .replaceAll("__INSTALL_DIR__", esc(installDir))
+    .replaceAll("__NODE_BIN__", esc(nodeBin))
+    .replaceAll("__NODE_BIN_DIR__", esc(nodeBinDir))
+    .replaceAll("__USER__", esc(user))
+    .replaceAll("__HOME__", esc(home));
+
+let lines = fs.readFileSync(tplPath, "utf8").split("\n").map((line) => {
+  if (/^(?:ExecStart|Environment)=/.test(line)) {
+    return replaceTokens(line, escapeQuoted);
+  }
+  return replaceTokens(line, escapePercent);
+});
 
 if (mode === "user") {
-  // User systemd instances run unprivileged: omit User= and mount-namespace directives
-  // (PrivateTmp=true fails with 226/NAMESPACE on unprivileged user managers), and bind
-  // WantedBy to default.target.
-  content = content
-    .split("\n")
-    .filter((line) => !/^User=/.test(line) && !/^PrivateTmp=/.test(line))
-    .map((line) => (line === "WantedBy=multi-user.target" ? "WantedBy=default.target" : line))
-    .join("\n");
+  // User systemd instances run unprivileged: omit User=, mount-namespace directives
+  // (PrivateTmp=true fails with 226/NAMESPACE on unprivileged user managers), and
+  // system-only network-online.target refs; bind WantedBy to default.target.
+  lines = lines
+    .filter(
+      (line) =>
+        !/^User=/.test(line) &&
+        !/^PrivateTmp=/.test(line) &&
+        !/^(?:After|Wants)=network-online\.target$/.test(line),
+    )
+    .map((line) => (line === "WantedBy=multi-user.target" ? "WantedBy=default.target" : line));
 }
 
-fs.writeFileSync(outPath, content, { encoding: "utf8", mode: 0o644 });
+fs.writeFileSync(outPath, lines.join("\n"), { encoding: "utf8", mode: 0o644 });
 ' "$template_path" "$output_path" "$mode" "$REPO_ROOT" "$NODE_BIN" "$NODE_BIN_DIR" "$target_user" "$target_home"
 }
 
@@ -202,15 +206,18 @@ install_systemd_user() {
     return 0
   fi
 
-  local unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  local current_user current_home
+  current_user="$(resolve_current_user)"
+  current_home="${HOME:-$(resolve_user_home "$current_user")}"
+  local unit_dir="${XDG_CONFIG_HOME:-${current_home}/.config}/systemd/user"
   mkdir -p "$unit_dir"
 
   render_systemd_unit \
     "${REPO_ROOT}/deploy/systemd/ai-gateway.service" \
     "${unit_dir}/ai-gateway.service" \
     "user" \
-    "$USER" \
-    "$HOME"
+    "$current_user" \
+    "$current_home"
   log_ok "Rendered ${unit_dir}/ai-gateway.service"
 
   local units=("ai-gateway.service")
@@ -219,8 +226,8 @@ install_systemd_user() {
       "${REPO_ROOT}/deploy/systemd/cli-bridge.service" \
       "${unit_dir}/cli-bridge.service" \
       "user" \
-      "$USER" \
-      "$HOME"
+      "$current_user" \
+      "$current_home"
     log_ok "Rendered ${unit_dir}/cli-bridge.service"
     units+=("cli-bridge.service")
   fi
@@ -228,7 +235,7 @@ install_systemd_user() {
   if systemctl --user daemon-reload && systemctl --user enable --now "${units[@]}"; then
     log_ok "Enabled and started user systemd services: ${units[*]}"
     log_info "To keep user services running after SSH logout and across reboots, run:"
-    printf '  sudo loginctl enable-linger "%s"\n' "$USER"
+    printf '  sudo loginctl enable-linger "%s"\n' "$current_user"
   else
     log_warn "systemctl --user could not connect to the user D-Bus session (common over non-login SSH or containers)."
     log_info "Ensure XDG_RUNTIME_DIR=/run/user/$(id -u) is set and lingering is enabled, or run without systemd:"
@@ -254,12 +261,46 @@ install_systemd_system() {
     fi
   fi
 
-  local target_user="${SERVICE_USER:-${SUDO_USER:-$USER}}"
+  local current_user target_user target_group target_home
+  current_user="$(resolve_current_user)"
+  target_user="${SERVICE_USER:-${SUDO_USER:-$current_user}}"
+
+  if ! id "$target_user" >/dev/null 2>&1; then
+    log_error "Target service user '${target_user}' does not exist."
+    exit 1
+  fi
   if [[ "$target_user" == "root" ]]; then
     log_warn "Installing system services as root. Prefer passing --user <non-root-user> for least privilege."
   fi
-  local target_home
+
+  target_group="$(id -gn "$target_user")"
   target_home="$(resolve_user_home "$target_user")"
+
+  # Ensure .env (0600), data/, and (when run under root/sudo) build/install outputs
+  # are owned by target_user so non-root services and subsequent update.sh never hit EACCES.
+  if [[ "$target_user" != "$current_user" ]]; then
+    log_info "Aligning ownership of .env and data/ to ${target_user}:${target_group}..."
+    if [[ -f "$ENV_FILE" ]]; then
+      "${sudo_cmd[@]}" chown "${target_user}:${target_group}" "$ENV_FILE"
+      "${sudo_cmd[@]}" chmod 600 "$ENV_FILE"
+    fi
+    "${sudo_cmd[@]}" chown -R "${target_user}:${target_group}" "${REPO_ROOT}/data"
+    if (( EUID == 0 )); then
+      local artifact_dir
+      for artifact_dir in \
+        "${REPO_ROOT}/dist" \
+        "${REPO_ROOT}/web/dist" \
+        "${REPO_ROOT}/packages/cli-bridge/dist" \
+        "${REPO_ROOT}/node_modules" \
+        "${REPO_ROOT}/web/node_modules" \
+        "${REPO_ROOT}/packages/cli-bridge/node_modules" \
+        "${RUN_DIR}"; do
+        if [[ -e "$artifact_dir" ]]; then
+          "${sudo_cmd[@]}" chown -R "${target_user}:${target_group}" "$artifact_dir"
+        fi
+      done
+    fi
+  fi
 
   local tmp_dir
   tmp_dir="$(mktemp -d)"
@@ -312,11 +353,18 @@ main() {
     exit 1
   fi
 
-  # Verify better-sqlite3 native binding loads cleanly; rebuild if prebuild is missing.
+  # Verify better-sqlite3 native binding loads cleanly (standard Linux glibc/musl x64/arm64
+  # ship bundled prebuilds). On exotic architectures, attempt building from source.
   if ! "$NODE_BIN" -e "import('better-sqlite3').then((m) => { const db = new m.default(':memory:'); db.close(); })" >/dev/null 2>&1; then
-    log_warn "better-sqlite3 native addon did not load from prebuild; running 'pnpm rebuild better-sqlite3'..."
-    if ! run_pnpm rebuild better-sqlite3; then
-      log_error "Failed to build better-sqlite3 native addon. Install build tools and retry:"
+    log_warn "better-sqlite3 prebuilt binary did not load; attempting native build from source..."
+    local sqlite_dir="${REPO_ROOT}/node_modules/better-sqlite3"
+    if [[ -d "$sqlite_dir" ]] && command -v npm >/dev/null 2>&1; then
+      npm --prefix "$sqlite_dir" run build-release || true
+    else
+      run_pnpm rebuild better-sqlite3 || true
+    fi
+    if ! "$NODE_BIN" -e "import('better-sqlite3').then((m) => { const db = new m.default(':memory:'); db.close(); })" >/dev/null 2>&1; then
+      log_error "Failed to load or build better-sqlite3 native addon. Install build tools and retry:"
       print_build_tools_hint "$pm"
       exit 1
     fi
@@ -343,11 +391,11 @@ main() {
         printf '  ./scripts/linux/stop.sh\n'
       else
         log_info "Installation complete! Choose how to run:"
-        printf '  # Quick foreground/background start without systemd:\n'
+        printf '  # Quick background start without systemd:\n'
         printf '  ./scripts/linux/start.sh%s\n' "$([[ "$NO_BRIDGE" == "true" ]] && echo ' --no-bridge' || echo '')"
         printf '  # Or install & enable systemd user service (recommended, no root):\n'
         printf '  ./scripts/linux/install.sh --systemd-user%s\n' "$([[ "$NO_BRIDGE" == "true" ]] && echo ' --no-bridge' || echo '')"
-        printf '  # Or install & enable systemd system service (requires sudo):\n'
+        printf '  # Or install & enable systemd system service (uses sudo only for unit install):\n'
         printf '  ./scripts/linux/install.sh --systemd-system%s\n' "$([[ "$NO_BRIDGE" == "true" ]] && echo ' --no-bridge' || echo '')"
       fi
       ;;

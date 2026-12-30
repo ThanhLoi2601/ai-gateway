@@ -78,46 +78,79 @@ if [[ "$NO_RESTART" == "true" ]]; then
   exit 0
 fi
 
+is_systemd_unit_managed() {
+  local scope="$1" # system | user
+  local unit="$2"
+  if [[ "$scope" == "system" ]]; then
+    [[ -f "/etc/systemd/system/${unit}" ]] && \
+      (systemctl is-active --quiet "$unit" 2>/dev/null || systemctl is-enabled --quiet "$unit" 2>/dev/null)
+  else
+    local user_unit_dir="${XDG_CONFIG_HOME:-${HOME:-/root}/.config}/systemd/user"
+    [[ -f "${user_unit_dir}/${unit}" ]] && \
+      (systemctl --user is-active --quiet "$unit" 2>/dev/null || systemctl --user is-enabled --quiet "$unit" 2>/dev/null)
+  fi
+}
+
 restart_detected_services() {
   # 1. System-level systemd services
-  if has_systemd && [[ -f /etc/systemd/system/ai-gateway.service ]] && \
-     (systemctl is-active --quiet ai-gateway.service 2>/dev/null || systemctl is-enabled --quiet ai-gateway.service 2>/dev/null); then
-    local sudo_cmd=()
-    if (( EUID != 0 )); then
-      sudo_cmd=("sudo")
+  if has_systemd; then
+    local sys_gw="false" sys_bridge="false"
+    is_systemd_unit_managed "system" "ai-gateway.service" && sys_gw="true"
+    if [[ "$NO_BRIDGE" != "true" ]]; then
+      is_systemd_unit_managed "system" "cli-bridge.service" && sys_bridge="true"
     fi
-    log_info "Restarting system systemd service: ai-gateway.service"
-    "${sudo_cmd[@]}" systemctl restart ai-gateway.service
 
-    if [[ "$NO_BRIDGE" != "true" && -f /etc/systemd/system/cli-bridge.service ]] && \
-       (systemctl is-active --quiet cli-bridge.service 2>/dev/null || systemctl is-enabled --quiet cli-bridge.service 2>/dev/null); then
-      log_info "Restarting system systemd service: cli-bridge.service"
-      "${sudo_cmd[@]}" systemctl restart cli-bridge.service
+    if [[ "$sys_gw" == "true" || "$sys_bridge" == "true" ]]; then
+      local sudo_cmd=()
+      if (( EUID != 0 )); then
+        if command -v sudo >/dev/null 2>&1; then
+          sudo_cmd=("sudo")
+        else
+          log_error "Restarting system systemd services requires root or sudo."
+          exit 1
+        fi
+      fi
+      if [[ "$sys_gw" == "true" ]]; then
+        log_info "Restarting system systemd service: ai-gateway.service"
+        "${sudo_cmd[@]}" systemctl restart ai-gateway.service
+      fi
+      if [[ "$sys_bridge" == "true" ]]; then
+        log_info "Restarting system systemd service: cli-bridge.service"
+        "${sudo_cmd[@]}" systemctl restart cli-bridge.service
+      fi
+      log_ok "System systemd services restarted."
+      return 0
     fi
-    log_ok "System systemd services restarted."
-    return 0
+
+    # 2. User-level systemd services
+    local user_gw="false" user_bridge="false"
+    is_systemd_unit_managed "user" "ai-gateway.service" && user_gw="true"
+    if [[ "$NO_BRIDGE" != "true" ]]; then
+      is_systemd_unit_managed "user" "cli-bridge.service" && user_bridge="true"
+    fi
+
+    if [[ "$user_gw" == "true" || "$user_bridge" == "true" ]]; then
+      if [[ "$user_gw" == "true" ]]; then
+        log_info "Restarting user systemd service: ai-gateway.service"
+        systemctl --user restart ai-gateway.service
+      fi
+      if [[ "$user_bridge" == "true" ]]; then
+        log_info "Restarting user systemd service: cli-bridge.service"
+        systemctl --user restart cli-bridge.service
+      fi
+      log_ok "User systemd services restarted."
+      return 0
+    fi
   fi
 
-  # 2. User-level systemd services
-  local user_unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-  if has_systemd && [[ -f "${user_unit_dir}/ai-gateway.service" ]] && \
-     (systemctl --user is-active --quiet ai-gateway.service 2>/dev/null || systemctl --user is-enabled --quiet ai-gateway.service 2>/dev/null); then
-    log_info "Restarting user systemd service: ai-gateway.service"
-    systemctl --user restart ai-gateway.service
-
-    if [[ "$NO_BRIDGE" != "true" && -f "${user_unit_dir}/cli-bridge.service" ]] && \
-       (systemctl --user is-active --quiet cli-bridge.service 2>/dev/null || systemctl --user is-enabled --quiet cli-bridge.service 2>/dev/null); then
-      log_info "Restarting user systemd service: cli-bridge.service"
-      systemctl --user restart cli-bridge.service
-    fi
-    log_ok "User systemd services restarted."
-    return 0
-  fi
-
-  # 3. Portable .run/ PID mode
-  local gw_pid="" bridge_running="false"
+  # 3. Portable .run/ PID mode (handles gateway+bridge, gateway-only, and bridge-only)
+  local gw_running="false" bridge_running="false"
   if [[ -f "${RUN_DIR}/ai-gateway.pid" ]]; then
+    local gw_pid
     gw_pid="$(tr -d '[:space:]' < "${RUN_DIR}/ai-gateway.pid")"
+    if is_pid_running "$gw_pid"; then
+      gw_running="true"
+    fi
   fi
   if [[ -f "${RUN_DIR}/cli-bridge.pid" ]]; then
     local bridge_pid
@@ -127,7 +160,7 @@ restart_detected_services() {
     fi
   fi
 
-  if [[ -n "$gw_pid" ]] && is_pid_running "$gw_pid"; then
+  if [[ "$gw_running" == "true" ]]; then
     log_info "Restarting .run/ PID-managed services..."
     "${SCRIPT_DIR}/stop.sh"
     if [[ "$NO_BRIDGE" == "true" || "$bridge_running" != "true" ]]; then
@@ -136,6 +169,14 @@ restart_detected_services() {
       "${SCRIPT_DIR}/start.sh"
     fi
     log_ok "PID-managed services restarted."
+    return 0
+  fi
+
+  if [[ "$bridge_running" == "true" && "$NO_BRIDGE" != "true" ]]; then
+    log_info "Restarting .run/ PID-managed cli-bridge..."
+    "${SCRIPT_DIR}/stop.sh" --only-bridge
+    "${SCRIPT_DIR}/start.sh" --only-bridge
+    log_ok "PID-managed cli-bridge restarted."
     return 0
   fi
 

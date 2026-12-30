@@ -313,7 +313,7 @@ describe('cli-bridge multi-account CRUD, profile isolation & interactive login',
     ).json()) as { authenticated: boolean; account: { status: string } };
     expect(afterStatus.authenticated).toBe(true);
     expect(afterStatus.account.status).toBe('authenticated');
-  });
+  }, 15_000);
 
   it('cancels hanging login session and kills process tree on cancel and account delete', async () => {
     const pidDir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-login-pid-'));

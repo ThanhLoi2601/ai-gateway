@@ -84,7 +84,7 @@ Vào mục **CLI Accounts** trên menu bên trái:
 1. Đảm bảo sidecar **Host CLI Bridge** đang chạy (ví dụ `corepack.cmd pnpm dev:bridge` trên Windows hoặc service `ai-gateway-cli-bridge` trên Linux).
 2. Trên thẻ của từng CLI:
    - Nếu chưa cài: bấm **Install** (1-click tự động cài đặt).
-   - Nếu đã cài: bạn có thể bấm **Update** khi có bản mới, bấm **Sign in** để đăng nhập tài khoản đầu tiên, hoặc **+ Add account** để thêm thêm tài khoản phụ.
+   - Nếu đã cài: bạn có thể bấm **Update** khi có bản mới, bấm **Sign in** để đăng nhập tài khoản đầu tiên, hoặc **+ Add account** để thêm tài khoản phụ.
 3. Sau khi đăng nhập, tài khoản xuất hiện ở bảng **Accounts** bên dưới với trạng thái **Signed in** và công tắc **Enabled**.
 
 ### 3.2 Xoay vòng nhiều tài khoản khi hết quota (Multi-Account Pool)
@@ -144,7 +144,7 @@ Vào mục **Virtual keys**:
 1. Bấm **+ Create key** ở góc trên phải.
 2. Đặt tên theo ứng dụng (ví dụ: `orca-opencode`, `codex-cli`, `vscode-copilot`, `claude-code`, `cursor`).
 3. *(Tùy chọn)* Giới hạn danh sách model được phép dùng (**Allowed models**), giới hạn số request/phút (**RPM cap**), hoặc trần ngân sách tháng (**Budget cap**).
-4. Bấm tạo và **copy ngay chuỗi `vkey_...`** — key plaintext chỉ hiển thị **đúng 1 lần duy nhất**. Trên bảng quản lý, hệ thống chỉ lưu mã băm **SHA-256** và hiển thị phần đầu rút gọn (ví dụ `vkey_PI_cLL_...`). Khi không dùng nữa, bấm **Revoke** để thu hồi ngay lập tức.
+4. Bấm tạo và **copy ngay chuỗi `vkey_...`** — key plaintext chỉ hiển thị **đúng 1 lần duy nhất**. Trên bảng quản lý, hệ thống chỉ lưu mã băm **SHA-256** và hiển thị phần đầu rút gọn (ví dụ `vkey_example_...`). Khi không dùng nữa, bấm **Revoke** để thu hồi ngay lập tức.
 
 ### 5.2 Kết nối vào các công cụ lập trình phổ biến
 

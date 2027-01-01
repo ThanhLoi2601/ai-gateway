@@ -76,7 +76,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             <h1 className="text-lg font-semibold leading-tight text-[#111827]">
               Unified AI Gateway
             </h1>
-            <p className="text-xs text-[#6b7280]">Admin control plane</p>
+            <p className="text-xs text-[#6b7280]">Control plane v1.4</p>
           </div>
         </div>
 

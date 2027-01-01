@@ -1,33 +1,45 @@
 # Client Integration Guides
 
-Ready-to-use, copy-paste configurations for connecting **OpenCode / Orca**, **Claude Code**, **Cursor**, **OpenAI SDKs**, and **cURL** to your `ai-gateway` instance (`http://localhost:8787`).
+Hướng dẫn copy-paste nhanh gọn để kết nối **Unified AI Provider (`ai-gateway`)** (`http://127.0.0.1:8787`) vào các công cụ lập trình và SDK phổ biến nhất:
 
-> **Before you start:** Create a Virtual Key (`vkey_...`) in **Web UI → Virtual keys** (or via `pnpm cli -- key create --name my-client`). Never commit real `vkey_...` values into Git — store them in environment variables or local secret managers.
+- [1. OpenCode & Orca (Responses API, Chat Completions & v1.4 CLI Bridge `tool_calls`)](#1-opencode--orca)
+- [2. OpenAI Codex CLI (`~/.codex/config.toml`)](#2-openai-codex-cli)
+- [3. GitHub Copilot trên VS Code (BYOK)](#3-github-copilot-trên-vs-code-byok)
+- [4. Claude Code (`/v1/messages`)](#4-claude-code-v1messages)
+- [5. Cursor](#5-cursor)
+- [6. Cline & Roo Code (VS Code)](#6-cline--roo-code-vs-code)
+- [7. Continue.dev](#7-continuedev)
+- [8. OpenAI & Anthropic SDK (Node.js & Python)](#8-openai--anthropic-sdk-nodejs--python)
+- [9. cURL Examples & Debugging Headers](#9-curl-examples--debugging-headers)
+
+> **Quy tắc bảo mật:** Mỗi ứng dụng nên dùng một **Virtual Key** riêng (`vkey_...`) tạo tại **Web UI → Virtual keys** (xem [Hướng dẫn sử dụng trực quan](./user-guide.md#5-tạo-virtual-key--kết-nối-vào-ứng-dụng)). **Tuyệt đối không commit** `vkey_...` thật vào Git — luôn truyền qua biến môi trường (`AI_GATEWAY_VIRTUAL_KEY`) hoặc secret store cục bộ.
 
 ---
 
 ## 1. OpenCode & Orca
 
-For the best reasoning + tool-calling experience with OpenCode and Orca, configure **two separate providers** pointing to the same `ai-gateway` URL (`http://localhost:8787/v1`):
+Để có trải nghiệm **reasoning + tool calling** tốt nhất trên OpenCode / Orca, nên khai báo **2 provider** trỏ về cùng địa chỉ `http://127.0.0.1:8787/v1`:
 
-1. **Responses API provider (`@ai-sdk/openai`)** for reasoning models like **`gpt-6-luna`** and **`gpt-6.1-sol`** — calls `POST /v1/responses` pass-through natively so multi-turn reasoning and tool calls work cleanly without Chat Completions `reasoning_effort` restrictions.
-2. **Chat Completions provider (`@ai-sdk/openai-compatible`)** for **`gpt-4.1*`**, Anthropic/Gemini cross-provider aliases (`smart`, `code`, `fast`), OpenRouter, Ollama, and Host CLI Bridge models — calls `POST /v1/chat/completions`.
+1. **Responses API (`@ai-sdk/openai`)** cho các model reasoning như **`gpt-6-luna`**, **`gpt-6.1-sol`** — đi thẳng qua `POST /v1/responses` pass-through để giữ nguyên reasoning khi gọi tools.
+2. **Chat Completions (`@ai-sdk/openai-compatible`)** cho **`gpt-4.1*`**, các alias đa provider (`smart`, `code`, `fast`) và **các model chạy qua Host CLI Bridge (v1.4)**.
 
-> **Note:** `POST /v1/responses` supports `openai` and `openai_compat` upstreams (excluding `host-cli-bridge`). On `/v1/chat/completions`, `ai-gateway` automatically forwards `reasoning_effort` and sets `reasoning_effort: "none"` on newer reasoning models if tools are sent without an explicit effort level — using `@ai-sdk/openai` (`/v1/responses`) avoids disabling reasoning when calling tools.
+> **Mới từ v1.4 (CLI Bridge `tool_calls`):** Host CLI Bridge (`packages/cli-bridge`) đã hỗ trợ đầy đủ OpenAI `tools` / `tool_calls` (kể cả parallel tool calls) trên cả 5 CLI driver (`agy`, `claude`, `gemini`, `codex`, `opencode`) với 3 lớp vô hiệu hóa native tools. Bạn chỉ cần bật **`"tool_call": true`** cho các model/alias CLI Bridge trong `opencode.json` (ví dụ `gemini-4-neon-high`, `gpt-6.2-sol`) để OpenCode đọc/sửa file và chạy lệnh trực tiếp trên workspace.
 
-### 1.1 Export your Virtual Key
+### Bước 1: Tạo Virtual Key & nạp biến môi trường
 
-**Windows PowerShell:**
+Tạo Virtual Key tên `orca-opencode` tại **Web UI → Virtual keys**, sau đó export vào shell:
+
 ```powershell
+# Windows (PowerShell)
 $env:AI_GATEWAY_VIRTUAL_KEY = "vkey_replace_with_your_virtual_key"
 ```
 
-**macOS / Linux (Bash / Zsh):**
 ```bash
+# macOS / Linux (Bash / Zsh)
 export AI_GATEWAY_VIRTUAL_KEY="vkey_replace_with_your_virtual_key"
 ```
 
-### 1.2 `opencode.json` (Split Responses API & Chat Completions)
+### Bước 2: Dán cấu hình vào `opencode.json`
 
 ```json
 {
@@ -37,7 +49,7 @@ export AI_GATEWAY_VIRTUAL_KEY="vkey_replace_with_your_virtual_key"
       "npm": "@ai-sdk/openai",
       "name": "AI Gateway (Responses API — Reasoning + Tools)",
       "options": {
-        "baseURL": "http://localhost:8787/v1",
+        "baseURL": "http://127.0.0.1:8787/v1",
         "apiKey": "{env:AI_GATEWAY_VIRTUAL_KEY}"
       },
       "models": {
@@ -55,9 +67,9 @@ export AI_GATEWAY_VIRTUAL_KEY="vkey_replace_with_your_virtual_key"
     },
     "ai-gateway-chat": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "AI Gateway (Chat Completions)",
+      "name": "AI Gateway (Chat Completions + v1.4 CLI Bridge Tools)",
       "options": {
-        "baseURL": "http://localhost:8787/v1",
+        "baseURL": "http://127.0.0.1:8787/v1",
         "apiKey": "{env:AI_GATEWAY_VIRTUAL_KEY}"
       },
       "models": {
@@ -67,6 +79,14 @@ export AI_GATEWAY_VIRTUAL_KEY="vkey_replace_with_your_virtual_key"
         },
         "openai/gpt-4.1-mini": {
           "name": "GPT-4.1 Mini",
+          "tool_call": true
+        },
+        "gemini-4-neon-high": {
+          "name": "CLI Bridge: Gemini 4 Neon (agy — v1.4 tool_calls)",
+          "tool_call": true
+        },
+        "gpt-6.2-sol": {
+          "name": "CLI Bridge: GPT-6.2 Sol (codex — v1.4 tool_calls)",
           "tool_call": true
         },
         "smart": {
@@ -83,68 +103,240 @@ export AI_GATEWAY_VIRTUAL_KEY="vkey_replace_with_your_virtual_key"
 }
 ```
 
-> Replace `openai/gpt-6-luna`, `openai/gpt-6.1-sol`, or `openai/gpt-4.1` with your own alias names (e.g. `reasoning`, `fast`) if you defined custom aliases in **Web UI → Model aliases**.
+### Bước 3: Test thử 1 câu lệnh có gọi tool
+
+Mở OpenCode / Orca, chọn một model trong `ai-gateway-responses` hoặc model CLI Bridge (`gemini-4-neon-high` / `gpt-6.2-sol`) rồi gửi:
+
+```text
+Read package.json and tell me the project name and Node version requirement.
+```
+
+Kiểm tra mục **Web UI → Request logs** để xác nhận request trả về `200` qua đúng provider/alias mong muốn.
 
 ---
 
-## 2. Claude Code (`/v1/messages`)
+## 2. OpenAI Codex CLI
 
-Set **`ANTHROPIC_BASE_URL` without a `/v1` suffix** — Claude Code automatically appends `/v1/messages` and `/v1/messages/count_tokens`.
+OpenAI Codex CLI hỗ trợ cấu hình provider tùy chỉnh trỏ trực tiếp tới endpoint **`POST /v1/responses`** của `ai-gateway`.
 
-### macOS / Linux (Bash / Zsh)
+### Bước 1: Tạo Virtual Key & nạp biến môi trường
 
-```bash
-export ANTHROPIC_BASE_URL="http://localhost:8787"
-export ANTHROPIC_API_KEY="vkey_replace_with_your_virtual_key"
-export ANTHROPIC_MODEL="smart"   # or anthropic/claude-sonnet-4-5
-claude
-```
-
-### Windows (PowerShell)
+Tạo Virtual Key tên `codex-cli` trong **Web UI → Virtual keys**, sau đó đặt biến môi trường `AI_GATEWAY_VIRTUAL_KEY`:
 
 ```powershell
-$env:ANTHROPIC_BASE_URL = "http://localhost:8787"
-$env:ANTHROPIC_API_KEY = "vkey_replace_with_your_virtual_key"
-$env:ANTHROPIC_MODEL = "smart"
-claude
+# Windows (PowerShell)
+$env:AI_GATEWAY_VIRTUAL_KEY = "vkey_replace_with_your_virtual_key"
 ```
 
-### How `/v1/messages` Routes Behind the Scenes
+```bash
+# macOS / Linux (Bash / Zsh)
+export AI_GATEWAY_VIRTUAL_KEY="vkey_replace_with_your_virtual_key"
+```
 
-- **Native Anthropic target (Fast-Path Pass-Through):** Forwards whitelisted headers (`anthropic-version`, `anthropic-beta`), preserves prompt caching (`cache_control`) and extended thinking (`thinking` + `signature`), and streams SSE without buffering.
-- **Non-Anthropic target or fallback (Cross-Provider Translation):** Translates cleanly to Gemini / OpenAI / OpenAI-Compatible with strict Anthropic SSE block sequencing (`content_block_stop` before opening the next block).
-- **Token counting (`POST /v1/messages/count_tokens`):** Forwards directly to Anthropic or returns a deterministic heuristic count (`X-Gateway-Token-Count-Mode: heuristic`) for non-Anthropic targets.
+### Bước 2: Dán cấu hình vào `~/.codex/config.toml`
+
+*(Trên Windows: `%USERPROFILE%\.codex\config.toml`; trên Linux/macOS: `~/.codex/config.toml`.)*
+
+```toml
+model_provider = "ai-gateway"
+model = "gpt-6.1-sol"
+
+[model_providers.ai-gateway]
+name = "Unified AI Gateway"
+base_url = "http://127.0.0.1:8787/v1"
+env_key = "AI_GATEWAY_VIRTUAL_KEY"
+wire_api = "responses"
+```
+
+> Bạn có thể thay `model = "gpt-6.1-sol"` bằng `gpt-6-luna` hoặc bất kỳ alias nào trỏ tới upstream `openai` / `openai_compat` hỗ trợ `/v1/responses`.
+
+### Bước 3: Test thử bằng 1 lệnh
+
+```bash
+codex exec "Reply with one word: pong"
+```
 
 ---
 
-## 3. Cursor
+## 3. GitHub Copilot trên VS Code (BYOK)
 
-1. Open **Cursor Settings → Models → OpenAI API Key**.
-2. Paste your Virtual Key (`vkey_replace_with_your_virtual_key`) into **OpenAI API Key**.
-3. Toggle **Override OpenAI Base URL** on and set:
+VS Code hỗ trợ chế độ **Bring Your Own Key (BYOK) / OpenAI Compatible** ngay trong bảng chọn model của GitHub Copilot Chat, cho phép bạn dùng mọi alias từ `ai-gateway` (kể cả model từ CLI Bridge hoặc Fallback chain) bên trong VS Code.
+
+### Bước 1: Tạo Virtual Key
+
+Vào **Web UI → Virtual keys → + Create key**, đặt tên `vscode-copilot` và copy chuỗi `vkey_...`.
+
+### Bước 2: Thêm `ai-gateway` trong VS Code Manage Models
+
+1. Mở **GitHub Copilot Chat** trong VS Code.
+2. Bấm vào menu chọn model ở góc dưới khung chat → chọn **Manage Models...**.
+3. Chọn **OpenAI Compatible** (hoặc **Add Model → OpenAI Compatible**).
+4. Điền thông tin:
+   - **Base URL / Endpoint**: `http://127.0.0.1:8787/v1`
+   - **API Key**: dán `vkey_replace_with_your_virtual_key` (VS Code tự lưu vào Secret Storage của hệ điều hành, không ghi vào `settings.json`).
+   - **Model ID**: nhập tên alias hoặc `provider/model` bạn đã cấu hình trên gateway (ví dụ `smart`, `gpt-6-luna`, `gemini-4-neon-high`).
+   - Bật **Tool Calling** nếu muốn dùng ở chế độ Copilot Agent.
+
+### Bước 3: Test thử trong Copilot Chat
+
+Chọn model vừa thêm trong Copilot Chat và gửi:
+
+```text
+Reply with "pong" and tell me what model route you are serving.
+```
+
+---
+
+## 4. Claude Code (`/v1/messages`)
+
+Claude Code kết nối trực tiếp vào endpoint chuẩn Anthropic **`/v1/messages`** của `ai-gateway`.
+
+> **Lưu ý quan trọng:** Đặt `ANTHROPIC_BASE_URL` **không có hậu tố `/v1`** — Claude Code sẽ tự nối `/v1/messages` và `/v1/messages/count_tokens`.
+
+### Bước 1: Tạo Virtual Key
+
+Tạo Virtual Key tên `claude-code` tại **Web UI → Virtual keys**.
+
+### Bước 2: Export biến môi trường
+
+```bash
+# macOS / Linux (Bash / Zsh)
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+export ANTHROPIC_API_KEY="vkey_replace_with_your_virtual_key"
+export ANTHROPIC_MODEL="smart"   # hoặc anthropic/claude-sonnet-4-5
+```
+
+```powershell
+# Windows (PowerShell)
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8787"
+$env:ANTHROPIC_API_KEY = "vkey_replace_with_your_virtual_key"
+$env:ANTHROPIC_MODEL = "smart"
+```
+
+### Bước 3: Test thử bằng 1 lệnh
+
+```bash
+claude -p "Reply with one word: pong"
+```
+
+**Cơ chế định tuyến phía sau `/v1/messages`:**
+- **Đích Anthropic gốc (Fast-Path Pass-Through):** chuyển tiếp header trong whitelist (`anthropic-version`, `anthropic-beta`), giữ nguyên prompt caching (`cache_control`) và extended thinking (`thinking` + `signature`), stream SSE không buffer.
+- **Đích khác (Gemini / OpenAI / OpenAI-Compatible) hoặc khi fallback:** dịch chuẩn xác sang định dạng SSE Anthropic (đóng `content_block_stop` trước khi mở block mới).
+- **`POST /v1/messages/count_tokens`:** chuyển thẳng lên Anthropic hoặc trả ước lượng heuristic (`X-Gateway-Token-Count-Mode: heuristic`) với đích non-Anthropic.
+
+---
+
+## 5. Cursor
+
+### Bước 1: Tạo Virtual Key
+
+Tạo Virtual Key tên `cursor` trong **Web UI → Virtual keys**.
+
+### Bước 2: Cấu hình trong Cursor Settings
+
+1. Mở **Cursor Settings → Models → OpenAI API Key**.
+2. Dán `vkey_replace_with_your_virtual_key` vào ô **OpenAI API Key**.
+3. Bật **Override OpenAI Base URL** và nhập:
    ```text
-   http://localhost:8787/v1
+   http://127.0.0.1:8787/v1
    ```
-4. Add custom model names matching your gateway aliases (e.g. `smart`, `fast`, `code`) or direct routes (`anthropic/claude-sonnet-4-5`, `gemini/gemini-2.5-pro`, `openai/gpt-4.1`).
-5. Click **Verify** to confirm connectivity.
+4. Thêm các tên model trùng với alias trên gateway (ví dụ `smart`, `fast`, `code`, `gpt-6-luna`, `gemini-4-neon-high`).
+
+### Bước 3: Xác minh & test thử
+
+Bấm **Verify** trong Cursor Settings, sau đó mở khung Chat và hỏi: `"Reply with one word: pong"`.
 
 ---
 
-## 4. OpenAI SDK (Node.js / TypeScript & Python)
+## 6. Cline & Roo Code (VS Code)
 
-### 4.1 Node.js / TypeScript (`openai` v4+)
+Cả **Cline** và **Roo Code** đều kết nối dễ dàng qua chế độ **OpenAI Compatible**.
+
+### Bước 1: Tạo Virtual Key
+
+Tạo Virtual Key tên `cline` (hoặc `roo-code`) trong **Web UI → Virtual keys**.
+
+### Bước 2: Dán cấu hình trong Settings của Extension
+
+Mở biểu tượng bánh răng (**Settings**) trong Cline / Roo Code và điền:
+
+- **API Provider**: `OpenAI Compatible`
+- **Base URL**: `http://127.0.0.1:8787/v1`
+- **API Key**: `vkey_replace_with_your_virtual_key`
+- **Model ID**: nhập tên alias (ví dụ `smart`, `code`, `gpt-6-luna`, `gemini-4-neon-high`)
+- *(Tùy chọn)* Bật **Supports Native Tool Calling** / **Streaming** nếu extension yêu cầu.
+
+### Bước 3: Test thử 1 tác vụ ngắn
+
+Bấm **Done** để lưu, sau đó gửi trong khung chat Cline / Roo Code:
+
+```text
+List the files in the root directory and summarize what this repo does in 2 sentences.
+```
+
+---
+
+## 7. Continue.dev
+
+### Bước 1: Tạo Virtual Key
+
+Tạo Virtual Key tên `continue` trong **Web UI → Virtual keys** và đặt biến môi trường `AI_GATEWAY_VIRTUAL_KEY` (hoặc lưu vào Continue Secrets).
+
+### Bước 2: Dán cấu hình vào `~/.continue/config.yaml`
+
+```yaml
+name: AI Gateway Local
+version: 1.0.0
+schema: v1
+
+models:
+  - name: Gateway Smart
+    provider: openai
+    model: smart
+    apiBase: http://127.0.0.1:8787/v1
+    apiKey: ${{ secrets.AI_GATEWAY_VIRTUAL_KEY }}
+    roles:
+      - chat
+      - edit
+      - apply
+
+  - name: CLI Bridge Gemini 4 Neon
+    provider: openai
+    model: gemini-4-neon-high
+    apiBase: http://127.0.0.1:8787/v1
+    apiKey: ${{ secrets.AI_GATEWAY_VIRTUAL_KEY }}
+    roles:
+      - chat
+      - edit
+```
+
+### Bước 3: Test thử
+
+Mở Continue sidebar trong VS Code / JetBrains, chọn **Gateway Smart** và gửi `"Reply with one word: pong"`.
+
+---
+
+## 8. OpenAI & Anthropic SDK (Node.js & Python)
+
+### Bước 1: Tạo Virtual Key & nạp biến môi trường
+
+Tạo Virtual Key tên `my-app-sdk` và export `AI_GATEWAY_VIRTUAL_KEY="vkey_replace_with_your_virtual_key"`.
+
+### Bước 2: Dán code mẫu
+
+#### 8.1 Node.js / TypeScript — OpenAI SDK (`openai` v4+)
 
 ```ts
 import OpenAI from 'openai';
 
 const client = new OpenAI({
-  baseURL: 'http://localhost:8787/v1',
+  baseURL: 'http://127.0.0.1:8787/v1',
   apiKey: process.env.AI_GATEWAY_VIRTUAL_KEY, // vkey_...
 });
 
 // 1) Chat Completions API (/v1/chat/completions)
 const chat = await client.chat.completions.create({
-  model: 'openai/gpt-4.1', // or alias such as "smart"
+  model: 'smart', // hoặc openai/gpt-4.1, gemini-4-neon-high
   messages: [{ role: 'user', content: 'Summarize SQLite WAL mode in 2 sentences.' }],
 });
 console.log(chat.choices[0]?.message.content);
@@ -157,20 +349,20 @@ const response = await client.responses.create({
 console.log(response.output_text);
 ```
 
-### 4.2 Python (`openai` v1+)
+#### 8.2 Python — OpenAI SDK (`openai` v1+)
 
 ```python
 import os
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://localhost:8787/v1",
+    base_url="http://127.0.0.1:8787/v1",
     api_key=os.environ["AI_GATEWAY_VIRTUAL_KEY"],  # vkey_...
 )
 
 # 1) Chat Completions (/v1/chat/completions)
 chat = client.chat.completions.create(
-    model="openai/gpt-4.1",
+    model="smart",
     messages=[{"role": "user", "content": "Explain pre-first-byte fallback briefly."}],
 )
 print(chat.choices[0].message.content)
@@ -183,25 +375,68 @@ resp = client.responses.create(
 print(resp.output_text)
 ```
 
+#### 8.3 Node.js & Python — Anthropic SDK (`/v1/messages`)
+
+```ts
+// TypeScript (@anthropic-ai/sdk)
+import Anthropic from '@anthropic-ai/sdk';
+
+const anthropic = new Anthropic({
+  baseURL: 'http://127.0.0.1:8787',
+  apiKey: process.env.AI_GATEWAY_VIRTUAL_KEY, // vkey_...
+});
+
+const msg = await anthropic.messages.create({
+  model: 'smart',
+  max_tokens: 256,
+  messages: [{ role: 'user', content: 'Reply with one word: pong' }],
+});
+console.log(msg.content);
+```
+
+```python
+# Python (anthropic)
+import os
+from anthropic import Anthropic
+
+client = Anthropic(
+    base_url="http://127.0.0.1:8787",
+    api_key=os.environ["AI_GATEWAY_VIRTUAL_KEY"],  # vkey_...
+)
+
+msg = client.messages.create(
+    model="smart",
+    max_tokens=256,
+    messages=[{"role": "user", "content": "Reply with one word: pong"}],
+)
+print(msg.content)
+```
+
+### Bước 3: Chạy thử script
+
+Chạy file bằng `npx tsx test.ts` hoặc `python test.py` và kiểm tra kết quả trên terminal cùng mục **Web UI → Request logs**.
+
 ---
 
-## 5. cURL Examples
+## 9. cURL Examples & Debugging Headers
 
-Set a shell variable first so examples stay clean:
+### Bước 1 & 2: Đặt biến shell
 
 ```bash
-export GW_URL="http://localhost:8787"
+export GW_URL="http://127.0.0.1:8787"
 export GW_KEY="vkey_replace_with_your_virtual_key"
 ```
 
-### 5.1 List Available Models (`GET /v1/models`)
+### Bước 3: Gửi các lệnh cURL kiểm thử
+
+#### List Available Models (`GET /v1/models`)
 
 ```bash
 curl -s "${GW_URL}/v1/models" \
   -H "Authorization: Bearer ${GW_KEY}"
 ```
 
-### 5.2 Chat Completions — Non-Stream (`POST /v1/chat/completions`)
+#### Chat Completions — Non-Stream (`POST /v1/chat/completions`)
 
 ```bash
 curl -s "${GW_URL}/v1/chat/completions" \
@@ -215,7 +450,7 @@ curl -s "${GW_URL}/v1/chat/completions" \
   }'
 ```
 
-### 5.3 Chat Completions — Streaming SSE (`POST /v1/chat/completions`)
+#### Chat Completions — Streaming SSE (`POST /v1/chat/completions`)
 
 ```bash
 curl -N -s "${GW_URL}/v1/chat/completions" \
@@ -231,7 +466,7 @@ curl -N -s "${GW_URL}/v1/chat/completions" \
   }'
 ```
 
-### 5.4 OpenAI Responses API — Non-Stream & Streaming (`POST /v1/responses`)
+#### OpenAI Responses API — Non-Stream & Streaming (`POST /v1/responses`)
 
 ```bash
 # Non-stream
@@ -254,7 +489,7 @@ curl -N -s "${GW_URL}/v1/responses" \
   }'
 ```
 
-### 5.5 Anthropic Messages API (`POST /v1/messages`)
+#### Anthropic Messages API (`POST /v1/messages`)
 
 ```bash
 curl -s "${GW_URL}/v1/messages" \
@@ -270,16 +505,14 @@ curl -s "${GW_URL}/v1/messages" \
   }'
 ```
 
----
+### Useful Response Headers for Debugging
 
-## 6. Useful Response Headers for Debugging
+Mọi response từ `/v1/*` đều đính kèm header chẩn đoán để đối chiếu nhanh với **Web UI → Request logs**:
 
-Every `/v1/*` inference response includes observability headers:
-
-| Header | Description |
+| Header | Ý nghĩa |
 | :--- | :--- |
-| `X-Request-Id` | Unique gateway request ID (matches Request Logs in Web UI) |
-| `X-Gateway-Provider` | Resolved upstream provider ID that served the request |
-| `X-Gateway-Model` | Resolved upstream model ID |
-| `X-Gateway-Fallback-Count` | Number of pre-first-byte retries/fallbacks performed (`0` = primary succeeded) |
-| `X-Gateway-Token-Count-Mode` | Set to `heuristic` on `/v1/messages/count_tokens` for non-Anthropic targets |
+| `X-Request-Id` | Mã request duy nhất của gateway (khớp với bảng Request Logs trên Web UI) |
+| `X-Gateway-Provider` | Provider upstream thực tế đã phục vụ request |
+| `X-Gateway-Model` | Model upstream thực tế đã phục vụ request |
+| `X-Gateway-Fallback-Count` | Số lần retry/fallback trước first-byte (`0` = tầng ưu tiên đầu tiên thành công) |
+| `X-Gateway-Token-Count-Mode` | Mang giá trị `heuristic` trên `/v1/messages/count_tokens` với đích non-Anthropic |

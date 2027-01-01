@@ -142,6 +142,7 @@ export class AccountStore {
   readonly storePath: string;
   private readonly now: () => number;
   private readonly accounts = new Map<string, CliAccount>();
+  private lastCreatedAt = 0;
 
   constructor(options: AccountStoreOptions) {
     this.profilesDir = path.resolve(options.profilesDir);
@@ -172,6 +173,9 @@ export class AccountStore {
     for (const account of parsed.data.accounts) {
       const safeDir = assertSafeProfileDir(this.profilesDir, account.profileDir);
       this.accounts.set(account.id, { ...account, profileDir: safeDir });
+      if (account.createdAt > this.lastCreatedAt) {
+        this.lastCreatedAt = account.createdAt;
+      }
     }
   }
 
@@ -275,7 +279,9 @@ export class AccountStore {
     enforcePosixMode(driverDir, 0o700);
     enforcePosixMode(profileDir, 0o700);
 
-    const ts = this.now();
+    const rawNow = this.now();
+    const ts = rawNow > this.lastCreatedAt ? rawNow : this.lastCreatedAt + 1;
+    this.lastCreatedAt = ts;
     const account: CliAccount = {
       id,
       driver,

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 const PACKAGE_TO_BIN = {
@@ -31,6 +31,10 @@ function recordInvocation() {
   }
 }
 
+function shQuote(value) {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
 function writeFakeBinary() {
   const pkgDir = path.join(prefixDir, 'node_modules', binName);
   const binDir = path.join(prefixDir, 'node_modules', '.bin');
@@ -52,18 +56,40 @@ function writeFakeBinary() {
     ].join('\n'),
     'utf8',
   );
+  try {
+    chmodSync(entryPath, 0o755);
+  } catch {
+    // chmod may be a no-op on Windows.
+  }
 
   // Windows npm-style global shim using %dp0%\...
   const cmdShim = path.join(binDir, `${binName}.cmd`);
   writeFileSync(cmdShim, `@ECHO off\r\n"%dp0%\\..\\${binName}\\cli.mjs" %*\r\n`, 'utf8');
 
-  // POSIX executable shim (also harmless on Windows).
+  // POSIX executable bin entry: mirror real npm by symlinking to ../<binName>/cli.mjs on POSIX,
+  // with a shell wrapper fallback on Windows where symlink creation may require elevated privileges.
   const posixShim = path.join(binDir, binName);
-  writeFileSync(posixShim, `#!/usr/bin/env node\nimport '../${binName}/cli.mjs';\n`, 'utf8');
-  try {
-    chmodSync(posixShim, 0o755);
-  } catch {
-    // chmod may be a no-op on Windows.
+  rmSync(posixShim, { force: true });
+  let createdSymlink = false;
+  if (process.platform !== 'win32') {
+    try {
+      symlinkSync(`../${binName}/cli.mjs`, posixShim);
+      createdSymlink = true;
+    } catch {
+      createdSymlink = false;
+    }
+  }
+  if (!createdSymlink) {
+    writeFileSync(
+      posixShim,
+      `#!/bin/sh\nexec ${shQuote(process.execPath)} ${shQuote(entryPath)} "$@"\n`,
+      'utf8',
+    );
+    try {
+      chmodSync(posixShim, 0o755);
+    } catch {
+      // chmod may be a no-op on Windows.
+    }
   }
 }
 

@@ -9,7 +9,9 @@ import { type IsolatedTempFile, MODEL_ID_REGEX, redactSecrets } from './types.js
 export const SAFE_CMD_ARG_REGEX = /^[a-zA-Z0-9._:@/=+{}-]+$/;
 export const MAX_STDERR_BYTES = 16 * 1024;
 const MAX_SHIM_READ_BYTES = 32 * 1024;
+const MAX_SHEBANG_READ_BYTES = 256;
 const MAX_PROBE_STDOUT_BYTES = 256 * 1024;
+const POSIX_NODE_SHEBANG_REGEX = /^#!\s*\/usr\/bin\/env\s+node\s*(?:\r?\n|$)/;
 const POSIX_KILL_ESCALATION_MS = 3000;
 const CLEANUP_MAX_RETRIES = 20;
 const CLEANUP_RETRY_DELAY_MS = 50;
@@ -287,6 +289,25 @@ export function prepareSpawnCommand(
       shell: false,
       windowsVerbatimArguments: true,
     };
+  }
+
+  if (platform !== 'win32') {
+    const readShebang =
+      options.readShim ??
+      ((filePath: string) => readFilePrefixUtf8(filePath, MAX_SHEBANG_READ_BYTES));
+    let header = '';
+    try {
+      header = readShebang(resolvedPath);
+    } catch {
+      header = '';
+    }
+    if (POSIX_NODE_SHEBANG_REGEX.test(header)) {
+      return {
+        command: nodeExecPath,
+        args: [resolvedPath, ...args],
+        shell: false,
+      };
+    }
   }
 
   return {

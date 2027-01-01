@@ -6,7 +6,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureProfileDirectories } from '../../src/accounts/profile-env.js';
 import { AccountStore } from '../../src/accounts/store.js';
 import { loadBridgeConfig } from '../../src/config/loader.js';
-import { killProcessTree, resolveExecutablePath } from '../../src/core/process-runner.js';
+import {
+  killProcessTree,
+  prepareSpawnCommand,
+  resolveExecutablePath,
+} from '../../src/core/process-runner.js';
 import { DriverRegistry } from '../../src/drivers/registry.js';
 import { findBundledNpmCliJs, resolveNpmInstallCommand } from '../../src/installer/npm-runner.js';
 
@@ -193,5 +197,63 @@ describe('cli-bridge Linux / POSIX compatibility', () => {
     } else {
       expect(statSync(store.storePath).isFile()).toBe(true);
     }
+  });
+
+  it('resolves POSIX #!/usr/bin/env node shims to nodeExecPath while leaving shell scripts untouched', () => {
+    const nodeResolved = prepareSpawnCommand('/tools/node_modules/.bin/claude', ['--version'], {
+      platform: 'linux',
+      nodeExecPath: '/opt/node22/bin/node',
+      readShim: () => '#!/usr/bin/env node\nconsole.log("9.9.9");\n',
+    });
+    expect(nodeResolved).toEqual({
+      command: '/opt/node22/bin/node',
+      args: ['/tools/node_modules/.bin/claude', '--version'],
+      shell: false,
+    });
+
+    const shellResolved = prepareSpawnCommand('/usr/local/bin/my-cli', ['--version'], {
+      platform: 'linux',
+      nodeExecPath: '/opt/node22/bin/node',
+      readShim: () => '#!/bin/sh\necho 1.0.0\n',
+    });
+    expect(shellResolved).toEqual({
+      command: '/usr/local/bin/my-cli',
+      args: ['--version'],
+      shell: false,
+    });
+
+    const nativeResolved = prepareSpawnCommand('/usr/local/bin/elf-cli', ['--version'], {
+      platform: 'linux',
+      nodeExecPath: '/opt/node22/bin/node',
+      readShim: () => '\x7fELF\x02\x01\x01',
+    });
+    expect(nativeResolved).toEqual({
+      command: '/usr/local/bin/elf-cli',
+      args: ['--version'],
+      shell: false,
+    });
+  });
+
+  it('preserves deterministic account creation order even when Date.now() returns the same millisecond', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'cli-bridge-monotonic-store-'));
+    tempDirs.push(root);
+    const profilesDir = path.join(root, 'profiles');
+
+    const fixedClock = () => 1_700_000_000_000;
+    const store = new AccountStore({ profilesDir, now: fixedClock });
+    const labels = ['acc1', 'acc2', 'acc3', 'acc4', 'acc5', 'acc6'];
+    const created = labels.map((label) => store.create({ driver: 'claude', label }));
+
+    expect(store.list('claude').map((a) => a.label)).toEqual(labels);
+    for (let i = 1; i < created.length; i += 1) {
+      expect(created[i]?.createdAt).toBeGreaterThan(created[i - 1]?.createdAt ?? 0);
+    }
+
+    // Order remains identical after reloading from persisted accounts.json
+    const reloaded = new AccountStore({ profilesDir, now: fixedClock });
+    expect(reloaded.list('claude').map((a) => a.label)).toEqual(labels);
+    const acc7 = reloaded.create({ driver: 'claude', label: 'acc7' });
+    expect(acc7.createdAt).toBeGreaterThan(created[created.length - 1]?.createdAt ?? 0);
+    expect(reloaded.list('claude').map((a) => a.label)).toEqual([...labels, 'acc7']);
   });
 });

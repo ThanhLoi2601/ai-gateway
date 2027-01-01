@@ -24,6 +24,17 @@ export const codexDriver: CliDriver = {
       '--sandbox',
       'read-only',
       '--skip-git-repo-check',
+      '--ephemeral',
+      '--web-search',
+      'disabled',
+      '--no-subagents',
+      '--no-read-memories',
+      '--disable',
+      'shell_tool',
+      '--disable',
+      'unified_exec',
+      '--disable',
+      'view_image',
       '-c',
       'mcp_servers={}',
     ];
@@ -98,13 +109,18 @@ export const codexDriver: CliDriver = {
       }
 
       if (itemType === 'agent_message' || itemType === 'message') {
-        if (!state.emittedDeltaText && !state.emittedAssistantText) {
-          const text =
-            typeof item.text === 'string' ? item.text : extractTextFromContentArray(item.content);
-          if (text.length > 0) {
-            state.emittedAssistantText = true;
-            return [{ type: 'text_delta', text }];
-          }
+        if (state.emittedDeltaText) {
+          // Deltas for this item were already streamed; reset so subsequent items in the same turn can emit.
+          state.emittedDeltaText = false;
+          state.emittedAssistantText = true;
+          return [{ type: 'ignore' }];
+        }
+        const text =
+          typeof item.text === 'string' ? item.text : extractTextFromContentArray(item.content);
+        if (text.length > 0) {
+          const emittedText = state.emittedAssistantText ? `\n${text}` : text;
+          state.emittedAssistantText = true;
+          return [{ type: 'text_delta', text: emittedText }];
         }
       }
       return [{ type: 'ignore' }];

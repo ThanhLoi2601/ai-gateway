@@ -75,6 +75,8 @@ export interface DriverParseState {
   emittedAssistantText: boolean;
   inputTokens: number;
   outputTokens: number;
+  nativeToolAttemptSuppressed: boolean;
+  suppressedNativeToolKinds: string[];
 }
 
 export interface CliAvailability {

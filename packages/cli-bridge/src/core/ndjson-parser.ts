@@ -24,6 +24,8 @@ export function createDriverParseState(): DriverParseState {
     emittedAssistantText: false,
     inputTokens: 0,
     outputTokens: 0,
+    nativeToolAttemptSuppressed: false,
+    suppressedNativeToolKinds: [],
   };
 }
 
@@ -261,6 +263,26 @@ const NATIVE_TOOL_ITEM_TYPES: ReadonlySet<string> = new Set([
   'web_search',
 ]);
 
+const AGY_NATIVE_TOOL_STEP_TYPES: ReadonlySet<string> = new Set([
+  'run_command',
+  'read_file',
+  'write_file',
+  'edit_file',
+  'multi_replace_file_content',
+  'replace_file_content',
+  'grep_search',
+  'find_by_name',
+  'list_dir',
+  'search_web',
+  'read_url_content',
+  'browser_subagent',
+  'invoke_subagent',
+  'run_workflow',
+  'call_mcp_tool',
+]);
+
+const MAX_TRACKED_SUPPRESSED_KINDS = 16;
+
 const NATIVE_TOOL_CONTENT_BLOCK_TYPES: ReadonlySet<string> = new Set([
   'tool_use',
   'server_tool_use',
@@ -347,7 +369,7 @@ export function detectNativeToolEvent(
     if (
       stepTypeLower.length > 0 &&
       (NATIVE_TOOL_ITEM_TYPES.has(stepTypeLower) ||
-        stepTypeLower === 'run_command' ||
+        AGY_NATIVE_TOOL_STEP_TYPES.has(stepTypeLower) ||
         stepTypeLower.includes('tool'))
     ) {
       return { suppressed: true, dropEntireEvent: true, eventKind: stepType };
@@ -444,18 +466,21 @@ export class NdjsonStreamParser {
 
       if (parsedAsObject && isRecord(parsed)) {
         const nativeTool = detectNativeToolEvent(parsed);
-        if (nativeTool?.dropEntireEvent) {
-          events.push({
-            type: 'native_tool_suppressed',
-            eventKind: nativeTool.eventKind,
-          });
-          continue;
-        }
         if (nativeTool) {
+          this.state.nativeToolAttemptSuppressed = true;
+          if (
+            this.state.suppressedNativeToolKinds.length < MAX_TRACKED_SUPPRESSED_KINDS &&
+            !this.state.suppressedNativeToolKinds.includes(nativeTool.eventKind)
+          ) {
+            this.state.suppressedNativeToolKinds.push(nativeTool.eventKind);
+          }
           events.push({
             type: 'native_tool_suppressed',
             eventKind: nativeTool.eventKind,
           });
+          if (nativeTool.dropEntireEvent) {
+            continue;
+          }
         }
         const mapped = this.driver.mapNdjsonEvent(parsed, this.state);
         for (const event of mapped) {

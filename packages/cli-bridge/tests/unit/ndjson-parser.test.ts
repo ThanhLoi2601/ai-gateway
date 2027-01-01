@@ -414,13 +414,72 @@ describe('NdjsonStreamParser & 5 driver mappers', () => {
       JSON.stringify({ type: 'tool', part: { type: 'tool', text: 'SECRET_OC_TOOL' } }),
       JSON.stringify({ type: 'text', part: { text: 'OpenCode safe' } }),
     ].join('\n');
-    const ocEvents = feedSplit(new NdjsonStreamParser(opencodeDriver, 'auto'), ocRaw, 6);
+    const ocParser = new NdjsonStreamParser(opencodeDriver, 'auto');
+    const ocEvents = feedSplit(ocParser, ocRaw, 6);
     expect(ocEvents.filter((e) => e.type === 'native_tool_suppressed')).toHaveLength(1);
+    expect(ocParser.getState().nativeToolAttemptSuppressed).toBe(true);
+    expect(ocParser.getState().suppressedNativeToolKinds).toEqual(['tool']);
     expect(
       ocEvents
         .filter((e) => e.type === 'text_delta')
         .map((e) => e.text)
         .join(''),
     ).toBe('OpenCode safe');
+  });
+
+  it('preserves multi-item codex agent_message (commentary + final_answer with tool call) and tracks suppressed native tools on state', () => {
+    const codexMultiRaw = [
+      JSON.stringify({ type: 'thread.started', thread_id: 'thr_multi' }),
+      JSON.stringify({ type: 'turn.started' }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: {
+          id: 'item_0',
+          type: 'agent_message',
+          text: 'Em sẽ kiểm tra các project đang chạy.',
+          phase: 'commentary',
+        },
+      }),
+      JSON.stringify({
+        type: 'item.completed',
+        item: {
+          id: 'item_1',
+          type: 'agent_message',
+          text: '<gw_tool_call>{"name":"read","arguments":{"filePath":"package.json"}}</gw_tool_call>',
+          phase: 'final_answer',
+        },
+      }),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 100, output_tokens: 25 } }),
+    ].join('\n');
+
+    const codexParser = new NdjsonStreamParser(codexDriver, 'auto');
+    const codexEvents = feedSplit(codexParser, codexMultiRaw, 11);
+    const fullText = codexEvents
+      .filter((e) => e.type === 'text_delta')
+      .map((e) => e.text)
+      .join('');
+    expect(fullText).toBe(
+      'Em sẽ kiểm tra các project đang chạy.\n<gw_tool_call>{"name":"read","arguments":{"filePath":"package.json"}}</gw_tool_call>',
+    );
+    expect(codexParser.getState().nativeToolAttemptSuppressed).toBe(false);
+    expect(codexParser.getState().suppressedNativeToolKinds).toEqual([]);
+
+    // Also verify agy read_file / run_command step_update suppression updates state
+    const agyNativeRaw = [
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_type: 'run_command', text_delta: 'SECRET_CMD' },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_type: 'read_file', text_delta: 'SECRET_FILE' },
+      }),
+    ].join('\n');
+    const agyParser = new NdjsonStreamParser(agyDriver, 'auto');
+    const agyEvents = feedSplit(agyParser, agyNativeRaw, 9);
+    expect(agyEvents.filter((e) => e.type === 'native_tool_suppressed')).toHaveLength(2);
+    expect(agyEvents.filter((e) => e.type === 'text_delta')).toEqual([]);
+    expect(agyParser.getState().nativeToolAttemptSuppressed).toBe(true);
+    expect(agyParser.getState().suppressedNativeToolKinds).toEqual(['run_command', 'read_file']);
   });
 });

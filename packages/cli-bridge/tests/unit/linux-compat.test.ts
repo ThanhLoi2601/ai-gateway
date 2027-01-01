@@ -145,7 +145,14 @@ describe('cli-bridge Linux / POSIX compatibility', () => {
   });
 
   it('resolves colon-delimited PATH entries on linux', () => {
-    const root = mkdtempSync(path.join(tmpdir(), 'cli-bridge-linux-path-'));
+    // On Windows, stripping a drive letter makes the path drive-relative to process.cwd(),
+    // so place the temp dir on the same drive as process.cwd() when tmpdir() is on another drive.
+    const sameDriveBase =
+      process.platform === 'win32' &&
+      path.parse(tmpdir()).root.toLowerCase() !== path.parse(process.cwd()).root.toLowerCase()
+        ? process.cwd()
+        : tmpdir();
+    const root = mkdtempSync(path.join(sameDriveBase, '.tmp-cli-bridge-linux-path-'));
     tempDirs.push(root);
 
     const dirA = path.join(root, 'a');

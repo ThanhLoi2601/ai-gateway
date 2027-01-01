@@ -222,6 +222,7 @@ describe('cli-bridge v1.4 tool calling integration', () => {
   ): Promise<{ handle: BridgeServerHandle; baseUrl: string; tempRoot: string }> {
     const tempRoot = mkdtempSync(path.join(tmpdir(), 'cli-bridge-tools-'));
     tempDirs.push(tempRoot);
+    config.server.profilesDir = path.join(tempRoot, 'profiles');
     const handle = await startBridgeServer({
       config,
       baseEnv,

@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Planned (`v1.4.0`)
-- Native `tool_calls` and function-calling translation support in the Host CLI Bridge sidecar (`packages/cli-bridge`).
+## [1.4.0] - 2027-01-01
+
+### Added
+- **Host CLI Bridge `tool_calls` & Function Calling (`packages/cli-bridge` — PR 11 & PR 12):**
+  - Core tool-calling translation engine supporting OpenAI `tools`, `tool_choice`, structured tool-call extraction, argument validation, and multi-turn `tool` role message bridging.
+  - Wired native-tool suppression across all 5 CLI drivers (`agy`, `claude`, `gemini`, `codex`, `opencode`), streaming SSE `tool_calls` deltas, automatic 1-turn malformed-call repair, and full integration test coverage.
+- **Visual User Guide & Expanded Client Integration Guides ([docs/user-guide.md](docs/user-guide.md), [docs/client-guides.md](docs/client-guides.md)):**
+  - Step-by-step visual onboarding guide with 7 live Web UI screenshots covering Login, Overview, Providers & Routing, CLI Accounts, Virtual Keys, Chat Playground, and Request Logs.
+  - Expanded client setup instructions for **OpenCode / Orca**, **Codex CLI**, **GitHub Copilot (VS Code)**, **Claude Code**, **Cursor**, and **Cline / Roo Code**.
+
+### Fixed
+- **Linux CI & Cross-Platform Reliability (`packages/cli-bridge`):**
+  - Fixed Linux POSIX shebang handling in the CLI installer probe and enforced monotonic `createdAt` ordering for CLI account pools on Ubuntu CI.
+  - Resolved Windows abort cleanup race condition, same-chunk NDJSON error handling, and `accountPool` tracking edge cases.
 
 ## [1.3.0] - 2026-12-30
 
@@ -67,7 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Virtual Keys (SHA-256 hashed, scoped allowed models, RPM limits, monthly USD budgets), `KeyPool` round-robin & circuit breaker cooldowns, strict pre-first-byte retry/fallback, and end-to-end `AbortSignal` cancellation.
   - Asynchronous batched `UsageQueue` with graceful `SIGTERM`/`SIGINT` flush, AES-256-GCM encryption helpers, log redaction, Admin CLI (`pnpm cli`), and multi-stage Docker Compose deployment.
 
-[Unreleased]: https://github.com/ThanhLoi2601/ai-gateway/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/ThanhLoi2601/ai-gateway/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.4.0
 [1.3.0]: https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.3.0
 [1.2.0]: https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.2.0
 [1.1.0]: https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.1.0

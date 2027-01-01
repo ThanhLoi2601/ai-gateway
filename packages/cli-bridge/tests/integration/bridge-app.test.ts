@@ -105,6 +105,7 @@ describe('cli-bridge HTTP integration', () => {
   ): Promise<{ handle: BridgeServerHandle; baseUrl: string; tempRoot: string }> {
     const tempRoot = mkdtempSync(path.join(tmpdir(), 'cli-bridge-int-'));
     tempDirs.push(tempRoot);
+    config.server.profilesDir = path.join(tempRoot, 'profiles');
     const handle = await startBridgeServer({
       config,
       baseEnv,
@@ -127,7 +128,7 @@ describe('cli-bridge HTTP integration', () => {
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) {
-        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+        rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
       }
     }
   });

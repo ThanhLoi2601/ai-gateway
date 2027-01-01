@@ -500,8 +500,8 @@ function buildToolProtocolSection(
     '<tool_protocol>',
     'You are acting as a text-and-tool-planning model behind an API gateway.',
     'IMPORTANT RULES:',
-    '1. Do NOT invoke any native/built-in CLI tools, shell commands, or filesystem actions yourself.',
-    '2. When you need to call one or more client tools from <available_tools>, emit each call as a standalone block using EXACTLY this XML tag format:',
+    '1. NEVER invoke any native/built-in CLI tools, shell commands, or filesystem actions yourself; they are disabled by the gateway.',
+    `2. NEVER stop after only a preamble or promise (e.g. "I will check..." / "Em sẽ kiểm tra..."). Whenever you need to inspect files, run commands, search, or use a skill/tool, you MUST emit at least one <${tagName}>...</${tagName}> block in THIS SAME turn using EXACTLY this XML tag format:`,
     `<${tagName}>`,
     '{"name":"tool_name","arguments":{...}}',
     `</${tagName}>`,
@@ -698,6 +698,7 @@ export interface BuildToolRepairPromptInput {
   effectiveToolChoice: 'auto' | 'required' | 'forced';
   parallelToolCalls: boolean;
   tagName?: string;
+  nativeToolSuppressedKinds?: readonly string[];
 }
 
 const MAX_REPAIR_PREVIOUS_OUTPUT_CHARS = 4096;
@@ -717,17 +718,26 @@ export function buildToolRepairPrompt(input: BuildToolRepairPromptInput): {
     '$1$2\u200B',
   );
 
+  const nativeSuppressed =
+    Array.isArray(input.nativeToolSuppressedKinds) && input.nativeToolSuppressedKinds.length > 0;
+
   const errorLines =
     input.errors.length > 0
       ? input.errors.map((err, idx) => `${idx + 1}. [${err.code}] ${err.message}`)
-      : ['1. Your previous response did not contain a valid tool call block.'];
+      : nativeSuppressed
+        ? [
+            `1. [native_tool_attempt_suppressed] Attempted disabled native CLI tool (${input.nativeToolSuppressedKinds?.join(', ')}) instead of emitting <${tagName}>.`,
+          ]
+        : ['1. Your previous response did not contain a valid tool call block.'];
 
   const toolConstraint =
     input.effectiveToolChoice === 'forced' && input.forcedToolName
       ? `You MUST emit a valid <${tagName}>...</${tagName}> block calling ONLY "${input.forcedToolName}".`
       : input.effectiveToolChoice === 'required'
         ? `You MUST emit at least one valid <${tagName}>...</${tagName}> block using one of: [${input.allowedToolNames.join(', ')}].`
-        : `Fix your <${tagName}>...</${tagName}> block using one of [${input.allowedToolNames.join(', ')}], or reply with plain text without malformed tags if no tool is needed.`;
+        : nativeSuppressed
+          ? `Your previous attempt tried to call a disabled native CLI tool instead of emitting a client <${tagName}> block. Do NOT call native tools and do NOT stop after a preamble. Emit the required <${tagName}> JSON block now using one of: [${input.allowedToolNames.join(', ')}].`
+          : `Fix your <${tagName}>...</${tagName}> block using one of [${input.allowedToolNames.join(', ')}], or reply with plain text without malformed tags if no tool is needed.`;
 
   const parallelConstraint = input.parallelToolCalls
     ? ''

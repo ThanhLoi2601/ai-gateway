@@ -71,6 +71,7 @@ type OutboundToolStreamEvent =
   | { type: 'tool_call'; toolCall: ParsedToolCall };
 
 const REQUIRED_REASONING_BUFFER_MAX_BYTES = 16384;
+const AUTO_PREAMBLE_BUFFER_MAX_BYTES = 1024;
 
 function openAIError(message: string, type: string, code: string, param: string | null = null) {
   return {
@@ -626,18 +627,52 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       proc: CliProcessHandle,
       ndjsonParser: NdjsonStreamParser,
       toolParser: ToolCallStreamParser,
+      holdAutoPreamble: boolean,
     ) => {
       const stdoutIterator = proc.stdout[Symbol.asyncIterator]();
       const outboundQueue: OutboundToolStreamEvent[] = [];
+      const heldAutoEvents: OutboundToolStreamEvent[] = [];
+      let holdingAutoPreamble = holdAutoPreamble;
+      let heldAutoBytes = 0;
       let bufferedReasoning = '';
       let bufferedReasoningBytes = 0;
       let rawText = '';
       let preFirstByteError: string | undefined;
       let stdoutExhausted = false;
 
+      const flushHeldAutoToOutbound = (): void => {
+        holdingAutoPreamble = false;
+        if (heldAutoEvents.length > 0) {
+          outboundQueue.push(...heldAutoEvents);
+          heldAutoEvents.length = 0;
+          heldAutoBytes = 0;
+        }
+      };
+
+      const pushOutboundOrHold = (event: OutboundToolStreamEvent): void => {
+        if (event.type === 'tool_call') {
+          flushHeldAutoToOutbound();
+          outboundQueue.push(event);
+          return;
+        }
+        if (holdingAutoPreamble) {
+          const nextBytes = heldAutoBytes + Buffer.byteLength(event.text, 'utf8');
+          if (
+            nextBytes <= AUTO_PREAMBLE_BUFFER_MAX_BYTES ||
+            ndjsonParser.getState().nativeToolAttemptSuppressed
+          ) {
+            heldAutoEvents.push(event);
+            heldAutoBytes = nextBytes;
+            return;
+          }
+          flushHeldAutoToOutbound();
+        }
+        outboundQueue.push(event);
+      };
+
       const flushBufferedReasoningToOutbound = (): void => {
         if (bufferedReasoning.length > 0) {
-          outboundQueue.push({ type: 'reasoning_delta', text: bufferedReasoning });
+          pushOutboundOrHold({ type: 'reasoning_delta', text: bufferedReasoning });
           bufferedReasoning = '';
           bufferedReasoningBytes = 0;
         }
@@ -646,6 +681,9 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
       const handleNdjsonEvent = (event: BridgeStreamEvent): void => {
         if (event.type === 'error') {
           preFirstByteError = event.message;
+          if (heldAutoEvents.length > 0 && !ndjsonParser.getState().nativeToolAttemptSuppressed) {
+            flushHeldAutoToOutbound();
+          }
           return;
         }
         if (event.type === 'native_tool_suppressed') {
@@ -660,10 +698,10 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               bufferedReasoningBytes = nextBytes;
             } else {
               flushBufferedReasoningToOutbound();
-              outboundQueue.push({ type: 'reasoning_delta', text: event.text });
+              pushOutboundOrHold({ type: 'reasoning_delta', text: event.text });
             }
           } else {
-            outboundQueue.push({ type: 'reasoning_delta', text: event.text });
+            pushOutboundOrHold({ type: 'reasoning_delta', text: event.text });
           }
           return;
         }
@@ -672,10 +710,10 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
           for (const tpEvent of toolParser.push(event.text)) {
             if (tpEvent.type === 'text_delta') {
               flushBufferedReasoningToOutbound();
-              outboundQueue.push({ type: 'text_delta', text: tpEvent.text });
+              pushOutboundOrHold({ type: 'text_delta', text: tpEvent.text });
             } else if (tpEvent.type === 'tool_call') {
               flushBufferedReasoningToOutbound();
-              outboundQueue.push({ type: 'tool_call', toolCall: tpEvent.toolCall });
+              pushOutboundOrHold({ type: 'tool_call', toolCall: tpEvent.toolCall });
             }
           }
         }
@@ -695,11 +733,17 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
             for (const tpEvent of toolParser.flush()) {
               if (tpEvent.type === 'text_delta') {
                 flushBufferedReasoningToOutbound();
-                outboundQueue.push({ type: 'text_delta', text: tpEvent.text });
+                pushOutboundOrHold({ type: 'text_delta', text: tpEvent.text });
               } else if (tpEvent.type === 'tool_call') {
                 flushBufferedReasoningToOutbound();
-                outboundQueue.push({ type: 'tool_call', toolCall: tpEvent.toolCall });
+                pushOutboundOrHold({ type: 'tool_call', toolCall: tpEvent.toolCall });
               }
+            }
+            const nativeSuppressedWithoutCall =
+              ndjsonParser.getState().nativeToolAttemptSuppressed &&
+              toolParser.getToolCalls().length === 0;
+            if (!nativeSuppressedWithoutCall) {
+              flushHeldAutoToOutbound();
             }
           }
           break;
@@ -879,11 +923,14 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
           let totalPromptChars = promptChars;
           let totalOutputChars = run1.rawOutput.length + run1.reasoningText.length;
 
+          const nativeToolSuppressedWithoutCall =
+            finalParsed.toolCalls.length === 0 && run1.state.nativeToolAttemptSuppressed;
           const needsRepair =
             finalParsed.toolCalls.length === 0 &&
             (effectiveToolChoice === 'required' ||
               effectiveToolChoice === 'forced' ||
-              finalParsed.parseErrors.length > 0);
+              finalParsed.parseErrors.length > 0 ||
+              nativeToolSuppressedWithoutCall);
 
           if (needsRepair && config.toolCalling.maxRepairAttempts >= 1) {
             if (abortHandle.controller.signal.aborted) {
@@ -900,6 +947,9 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               effectiveToolChoice: effectiveToolChoice === 'none' ? 'auto' : effectiveToolChoice,
               parallelToolCalls,
               tagName: config.toolCalling.tagName,
+              nativeToolSuppressedKinds: nativeToolSuppressedWithoutCall
+                ? run1.state.suppressedNativeToolKinds
+                : undefined,
             });
             totalPromptChars += repairPrompt.promptChars;
 
@@ -1476,11 +1526,14 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
         // Streaming mode: tool-calling active (state-machine parser + BUFFERED_FOR_REQUIRED + 1-turn pre-first-byte repair)
         const primaryRun = await spawnDriverRun(account, prompt);
         const primaryToolParser = new ToolCallStreamParser(toolParserOptions);
+        const holdAutoPreamble =
+          effectiveToolChoice === 'auto' && config.toolCalling.maxRepairAttempts >= 1;
         const primaryDrain = await drainToolStreamUntilFirstByte(
           account,
           primaryRun.proc,
           primaryRun.ndjsonParser,
           primaryToolParser,
+          holdAutoPreamble,
         );
 
         let activeProc = primaryRun.proc;
@@ -1566,11 +1619,16 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
           }
 
           // CLI succeeded (exitCode 0) before first-byte, yet produced 0 outbound events.
+          const primaryState = primaryRun.ndjsonParser.getState();
+          const primaryNativeToolSuppressedWithoutCall =
+            primaryState.nativeToolAttemptSuppressed &&
+            primaryToolParser.getToolCalls().length === 0;
           const canRepair =
             config.toolCalling.maxRepairAttempts >= 1 &&
             (effectiveToolChoice === 'required' ||
               effectiveToolChoice === 'forced' ||
-              primaryToolParser.getParseErrors().length > 0);
+              primaryToolParser.getParseErrors().length > 0 ||
+              primaryNativeToolSuppressedWithoutCall);
 
           if (canRepair) {
             if (abortHandle.controller.signal.aborted) {
@@ -1578,7 +1636,6 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               return new Response(null, { status: 499 });
             }
             repairAttempted = true;
-            const primaryState = primaryRun.ndjsonParser.getState();
             priorInputTokens += primaryState.inputTokens;
             priorOutputTokens += primaryState.outputTokens;
             priorOutputChars += primaryDrain.rawText.length;
@@ -1592,6 +1649,9 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               effectiveToolChoice: effectiveToolChoice === 'none' ? 'auto' : effectiveToolChoice,
               parallelToolCalls,
               tagName: config.toolCalling.tagName,
+              nativeToolSuppressedKinds: primaryNativeToolSuppressedWithoutCall
+                ? primaryState.suppressedNativeToolKinds
+                : undefined,
             });
             totalPromptChars += repairPrompt.promptChars;
 
@@ -1602,6 +1662,7 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
               repairRun.proc,
               repairRun.ndjsonParser,
               repairToolParser,
+              false,
             );
 
             activeProc = repairRun.proc;

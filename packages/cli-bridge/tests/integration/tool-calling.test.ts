@@ -691,6 +691,15 @@ describe('cli-bridge v1.4 tool calling integration', () => {
     expect(codex.argv).toContain('--sandbox');
     expect(codex.argv).toContain('read-only');
     expect(codex.argv).toContain('--skip-git-repo-check');
+    expect(codex.argv).toContain('--ephemeral');
+    expect(codex.argv).toContain('--web-search');
+    expect(codex.argv[codex.argv.indexOf('--web-search') + 1]).toBe('disabled');
+    expect(codex.argv).toContain('--no-subagents');
+    expect(codex.argv).toContain('--no-read-memories');
+    expect(codex.argv).toContain('--disable');
+    expect(codex.argv).toContain('shell_tool');
+    expect(codex.argv).toContain('unified_exec');
+    expect(codex.argv).toContain('view_image');
     expect(codex.argv).toContain('-c');
     expect(codex.argv).toContain('mcp_servers={}');
     expect(codex.argv[codex.argv.length - 1]).toBe('-');
@@ -1047,4 +1056,180 @@ describe('cli-bridge v1.4 tool calling integration', () => {
     expect(typeof completedLogs[0]?.requestId).toBe('string');
     expect(typeof completedLogs[0]?.latencyMs).toBe('number');
   });
+
+  it('triggers 1-turn repair when preamble + suppressed native tool event (command_execution / tool_use / functionCall) produces 0 gw_tool_call in both stream=false and stream=true', async () => {
+    for (const nativeKind of ['command_execution', 'tool_use', 'functionCall'] as const) {
+      const logs: string[] = [];
+      const { baseUrl } = await boot(
+        makeAllDriversConfig({ maxRepairAttempts: 1 }),
+        {
+          ...process.env,
+          FAKE_CLI_MODE: 'tool-native-suppressed-preamble-repair',
+          FAKE_CLI_NATIVE_KIND: nativeKind,
+          FAKE_CLI_SPLIT_UTF8: '1',
+        },
+        (line) => logs.push(line),
+      );
+
+      // Non-stream auto mode
+      const nsRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'codex/gpt-5',
+          stream: false,
+          tools: SAMPLE_TOOLS,
+          tool_choice: 'auto',
+          messages: [{ role: 'user', content: 'Kiểm tra các project đang chạy' }],
+        }),
+      });
+      expect(nsRes.status).toBe(200);
+      const nsBody = (await nsRes.json()) as {
+        choices: Array<{
+          finish_reason: string;
+          message: {
+            tool_calls?: Array<{ function: { name: string; arguments: string } }>;
+          };
+        }>;
+      };
+      expect(nsBody.choices[0]?.finish_reason).toBe('tool_calls');
+      expect(nsBody.choices[0]?.message.tool_calls).toHaveLength(1);
+      expect(nsBody.choices[0]?.message.tool_calls?.[0]?.function.name).toBe('read');
+      expect(
+        JSON.parse(nsBody.choices[0]?.message.tool_calls?.[0]?.function.arguments ?? '{}'),
+      ).toEqual({ filePath: 'repaired-from-native.ts' });
+
+      // Streaming SSE auto mode (preamble held pre-first-byte -> repair emits clean tool_calls)
+      const sRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'codex/gpt-5',
+          stream: true,
+          tools: SAMPLE_TOOLS,
+          tool_choice: 'auto',
+          messages: [{ role: 'user', content: 'Kiểm tra các project đang chạy' }],
+        }),
+      });
+      expect(sRes.status).toBe(200);
+      const rawSse = await sRes.text();
+      const sse = parseOpenAiSse(rawSse);
+      expect(sse.hasDone).toBe(true);
+      expect(sse.finishReason).toBe('tool_calls');
+      expect(sse.toolCalls).toHaveLength(1);
+      expect(sse.toolCalls[0]?.function.name).toBe('read');
+      expect(JSON.parse(sse.toolCalls[0]?.function.arguments ?? '{}')).toEqual({
+        filePath: 'repaired-from-native.ts',
+      });
+      expect(rawSse).not.toContain('SECRET_NATIVE_REPAIR_ARG');
+      expect(logs.join('\n')).not.toContain('SECRET_NATIVE_REPAIR_ARG');
+    }
+  }, 20000);
+
+  it('preserves codex multi-item commentary + final_answer tool call without dropping item_1 (stream=false and stream=true)', async () => {
+    const { baseUrl } = await boot(makeAllDriversConfig({ maxRepairAttempts: 0 }), {
+      ...process.env,
+      FAKE_CLI_MODE: 'codex-commentary-then-tool',
+      FAKE_CLI_SPLIT_UTF8: '1',
+    });
+
+    const nsRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'codex/gpt-5',
+        stream: false,
+        tools: SAMPLE_TOOLS,
+        messages: [{ role: 'user', content: 'Kiểm tra các project đang chạy' }],
+      }),
+    });
+    expect(nsRes.status).toBe(200);
+    const nsBody = (await nsRes.json()) as {
+      choices: Array<{
+        finish_reason: string;
+        message: {
+          content: string | null;
+          tool_calls?: Array<{ function: { name: string; arguments: string } }>;
+        };
+      }>;
+    };
+    expect(nsBody.choices[0]?.finish_reason).toBe('tool_calls');
+    expect(nsBody.choices[0]?.message.content).toContain(
+      'Mình sẽ kiểm tra các tiến trình đang chạy.',
+    );
+    expect(nsBody.choices[0]?.message.tool_calls).toHaveLength(1);
+    expect(nsBody.choices[0]?.message.tool_calls?.[0]?.function.name).toBe('read');
+
+    const sRes = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'codex/gpt-5',
+        stream: true,
+        tools: SAMPLE_TOOLS,
+        messages: [{ role: 'user', content: 'Kiểm tra các project đang chạy' }],
+      }),
+    });
+    expect(sRes.status).toBe(200);
+    const sse = parseOpenAiSse(await sRes.text());
+    expect(sse.finishReason).toBe('tool_calls');
+    expect(sse.content).toContain('Mình sẽ kiểm tra các tiến trình đang chạy.');
+    expect(sse.toolCalls).toHaveLength(1);
+    expect(sse.toolCalls[0]?.function.name).toBe('read');
+  }, 15000);
+
+  it('kills process tree, releases semaphore, and cleans temp dir when AbortSignal fires during native-tool-suppression repair', async () => {
+    const pidDir = mkdtempSync(path.join(tmpdir(), 'cli-bridge-abort-native-repair-'));
+    tempDirs.push(pidDir);
+    const pidFile = path.join(pidDir, 'pids.json');
+    const srv = await boot(makeAllDriversConfig({ maxRepairAttempts: 1 }), {
+      ...process.env,
+      FAKE_CLI_MODE: 'tool-native-suppressed-repair-hang',
+      FAKE_CLI_PID_FILE: pidFile,
+    });
+
+    const controller = new AbortController();
+    const reqPromise = fetch(`${srv.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'codex/gpt-5',
+        stream: true,
+        tools: SAMPLE_TOOLS,
+        tool_choice: 'auto',
+        messages: [{ role: 'user', content: 'Abort during native-tool repair' }],
+      }),
+      signal: controller.signal,
+    }).catch(() => null);
+
+    expect(await waitForCondition(() => existsSync(pidFile), 4000, 20)).toBe(true);
+    const pids = JSON.parse(readFileSync(pidFile, 'utf8')) as {
+      parentPid: number;
+      childPid: number;
+    };
+    expect(isProcessAlive(pids.parentPid)).toBe(true);
+    expect(isProcessAlive(pids.childPid)).toBe(true);
+
+    const t0 = Date.now();
+    controller.abort();
+    await reqPromise;
+    expect(
+      await waitForCondition(
+        () => !isProcessAlive(pids.parentPid) && !isProcessAlive(pids.childPid),
+        2000,
+        25,
+      ),
+    ).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(
+      await waitForCondition(
+        () => {
+          const stats = srv.handle.limiter.getStats();
+          return stats.active === 0 && stats.queued === 0 && readdirSync(srv.tempRoot).length === 0;
+        },
+        3000,
+        25,
+      ),
+    ).toBe(true);
+  }, 15000);
 });

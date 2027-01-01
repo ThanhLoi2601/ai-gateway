@@ -465,6 +465,107 @@ async function main() {
     return;
   }
 
+  if (mode === 'tool-native-suppressed-preamble-repair') {
+    if (stdinText.includes('<repair_request>')) {
+      await writeSplitUtf8(
+        [
+          JSON.stringify({
+            type: 'text_delta',
+            text: '<gw_tool_call>{"name":"read","arguments":{"filePath":"repaired-from-native.ts"}}</gw_tool_call>',
+          }),
+          JSON.stringify({ type: 'result', usage: { input_tokens: 21, output_tokens: 13 } }),
+        ],
+        splitUtf8,
+      );
+      return;
+    }
+    const nativeKind = process.env.FAKE_CLI_NATIVE_KIND || 'command_execution';
+    const nativeEvent =
+      nativeKind === 'tool_use'
+        ? { type: 'tool_use', name: 'Bash', input: { command: 'SECRET_NATIVE_REPAIR_ARG' } }
+        : nativeKind === 'functionCall'
+          ? { functionCall: { name: 'run_shell', args: { cmd: 'SECRET_NATIVE_REPAIR_ARG' } } }
+          : {
+              type: 'item.completed',
+              item: { type: 'command_execution', command: 'SECRET_NATIVE_REPAIR_ARG' },
+            };
+    await writeSplitUtf8(
+      [
+        JSON.stringify({
+          type: 'text_delta',
+          text: 'Em sẽ kiểm tra các project đang chạy.',
+        }),
+        JSON.stringify(nativeEvent),
+        JSON.stringify({ type: 'result', usage: { input_tokens: 15, output_tokens: 9 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
+  if (mode === 'tool-native-suppressed-repair-hang') {
+    if (!stdinText.includes('<repair_request>')) {
+      await writeSplitUtf8(
+        [
+          JSON.stringify({
+            type: 'text_delta',
+            text: 'Em sẽ kiểm tra các project đang chạy.',
+          }),
+          JSON.stringify({
+            type: 'item.completed',
+            item: { type: 'command_execution', command: 'ps aux' },
+          }),
+        ],
+        splitUtf8,
+      );
+      return;
+    }
+    const child = spawn(
+      process.execPath,
+      ['-e', 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 30000);'],
+      { stdio: 'ignore' },
+    );
+    if (process.env.FAKE_CLI_PID_FILE) {
+      writeFileSync(
+        process.env.FAKE_CLI_PID_FILE,
+        JSON.stringify({ parentPid: process.pid, childPid: child.pid }),
+        'utf8',
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 30000));
+    return;
+  }
+
+  if (mode === 'codex-commentary-then-tool') {
+    await writeSplitUtf8(
+      [
+        JSON.stringify({ type: 'thread.started', thread_id: 'thr_commentary' }),
+        JSON.stringify({ type: 'turn.started' }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: {
+            id: 'item_0',
+            type: 'agent_message',
+            text: 'Mình sẽ kiểm tra các tiến trình đang chạy.',
+            phase: 'commentary',
+          },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: {
+            id: 'item_1',
+            type: 'agent_message',
+            text: '<gw_tool_call>{"name":"read","arguments":{"filePath":"package.json"}}</gw_tool_call>',
+            phase: 'final_answer',
+          },
+        }),
+        JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 40, output_tokens: 18 } }),
+      ],
+      splitUtf8,
+    );
+    return;
+  }
+
   if (mode === 'tool-repair-hang') {
     if (!stdinText.includes('<repair_request>')) {
       process.stdout.write(

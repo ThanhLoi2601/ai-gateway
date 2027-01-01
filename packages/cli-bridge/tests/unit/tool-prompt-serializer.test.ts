@@ -471,4 +471,31 @@ describe('tool-prompt-serializer', () => {
     expect(repair.prompt).toContain('AT MOST ONE');
     expect(repair.promptChars).toBe(repair.prompt.length);
   });
+
+  it('includes anti-preamble directive in tool_protocol and builds native-tool suppression repair prompt', () => {
+    const tools = createOpenCodeSampleTools().slice(0, 2);
+    const serialized = serializeToolPrompt({
+      messages: [{ role: 'user', content: 'Check running projects' }],
+      tools,
+      toolChoice: 'auto',
+    });
+    expect(serialized.prompt).toContain('NEVER stop after only a preamble or promise');
+    expect(serialized.prompt).toContain('NEVER invoke any native/built-in CLI tools');
+
+    const nativeRepair = buildToolRepairPrompt({
+      originalPrompt: serialized.prompt,
+      previousOutput: 'Em sẽ kiểm tra các project đang chạy.',
+      errors: [],
+      allowedToolNames: ['read', 'write'],
+      effectiveToolChoice: 'auto',
+      parallelToolCalls: true,
+      nativeToolSuppressedKinds: ['command_execution'],
+    });
+    expect(nativeRepair.prompt).toContain('[native_tool_attempt_suppressed]');
+    expect(nativeRepair.prompt).toContain('disabled native CLI tool');
+    expect(nativeRepair.prompt).toContain(
+      'Do NOT call native tools and do NOT stop after a preamble',
+    );
+    expect(nativeRepair.prompt).toContain('<gw_tool_call>');
+  });
 });

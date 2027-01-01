@@ -67,9 +67,11 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
     <div className="login-grid-bg flex min-h-screen items-center justify-center px-4 py-12">
       <div className="w-full max-w-[420px] rounded-xl border border-[#e2e6ee] bg-white p-8 shadow-sm">
         <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#111827] text-xs font-semibold tracking-tight text-white">
-            AG
-          </div>
+          <img
+            src="/ui/app-icon.jpg"
+            alt="AI Gateway"
+            className="h-10 w-10 shrink-0 rounded-xl object-cover shadow-xs ring-1 ring-[#111827]/10"
+          />
           <div>
             <h1 className="text-lg font-semibold leading-tight text-[#111827]">
               Unified AI Gateway

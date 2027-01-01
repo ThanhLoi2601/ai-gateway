@@ -1,0 +1,212 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" fill="none">
+  <defs>
+    <linearGradient id="bgLight" x1="0" y1="0" x2="1200" y2="540" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F8FAFC" />
+    </linearGradient>
+    <linearGradient id="coreStrokeLight" x1="384" y1="72" x2="796" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <linearGradient id="bridgeStrokeLight" x1="878" y1="314" x2="1154" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284C7" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0.85" />
+    </linearGradient>
+    <linearGradient id="prismIconLight" x1="0" y1="0" x2="20" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+    <pattern id="gridLight" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#E2E8F0" stroke-width="0.7" stroke-opacity="0.65" />
+    </pattern>
+    <marker id="headBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0284C7" />
+    </marker>
+    <marker id="headIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6366F1" />
+    </marker>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+  </style>
+
+  <!-- Canvas background -->
+  <rect width="1200" height="540" rx="16" fill="url(#bgLight)" />
+  <rect width="1200" height="540" rx="16" fill="url(#gridLight)" />
+  <rect x="0.75" y="0.75" width="1198.5" height="538.5" rx="15.25" stroke="#CBD5E1" stroke-width="1.5" />
+
+  <!-- Top Header -->
+  <text x="32" y="44" class="sans" fill="#0F172A" font-size="16" font-weight="700" letter-spacing="0.4">ARCHITECTURE OVERVIEW</text>
+  <rect x="820" y="23" width="348" height="28" rx="14" fill="#F1F5F9" stroke="#CBD5E1" stroke-width="1" />
+  <text x="994" y="41" text-anchor="middle" class="mono" fill="#475569" font-size="11.5">Canonical IR · AbortSignal · Zero-YAML</text>
+
+  <!-- ==================== COLUMN 1: CLIENTS ==================== -->
+  <rect x="28" y="72" width="292" height="440" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.25" />
+  <rect x="46" y="88" width="28" height="28" rx="7" fill="#E0F2FE" stroke="#7DD3FC" />
+  <path d="M54 98 L58 102 L54 106 M61 106 L66 106" stroke="#0284C7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="84" y="102" class="sans" fill="#0F172A" font-size="13.5" font-weight="700">CLIENTS &amp; AGENTS</text>
+  <text x="84" y="117" class="mono" fill="#64748B" font-size="10.5">Bearer vkey_... / x-api-key</text>
+
+  <!-- Client Card 1 -->
+  <rect x="46" y="134" width="256" height="62" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <circle cx="64" cy="156" r="4" fill="#0284C7" />
+  <text x="76" y="160" class="sans" fill="#0F172A" font-size="13" font-weight="600">Web UI Dashboard</text>
+  <text x="60" y="180" class="mono" fill="#475569" font-size="11">/ui/ · HttpOnly Session Cookie</text>
+
+  <!-- Client Card 2 -->
+  <rect x="46" y="208" width="256" height="62" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <circle cx="64" cy="230" r="4" fill="#0891B2" />
+  <text x="76" y="234" class="sans" fill="#0F172A" font-size="13" font-weight="600">OpenCode &amp; Orca</text>
+  <text x="60" y="254" class="mono" fill="#475569" font-size="11">Responses · Chat · tool_calls</text>
+
+  <!-- Client Card 3 -->
+  <rect x="46" y="282" width="256" height="62" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <circle cx="64" cy="304" r="4" fill="#0284C7" />
+  <text x="76" y="308" class="sans" fill="#0F172A" font-size="13" font-weight="600">Codex CLI &amp; Copilot</text>
+  <text x="60" y="328" class="mono" fill="#475569" font-size="11">Responses API · VS Code BYOK</text>
+
+  <!-- Client Card 4 -->
+  <rect x="46" y="356" width="256" height="62" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <circle cx="64" cy="378" r="4" fill="#7C3AED" />
+  <text x="76" y="382" class="sans" fill="#0F172A" font-size="13" font-weight="600">Claude Code &amp; Cursor</text>
+  <text x="60" y="402" class="mono" fill="#475569" font-size="11">/v1/messages &amp; OpenAI Chat</text>
+
+  <!-- Client Card 5 -->
+  <rect x="46" y="430" width="256" height="62" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <circle cx="64" cy="452" r="4" fill="#4F46E5" />
+  <text x="76" y="456" class="sans" fill="#0F172A" font-size="13" font-weight="600">SDKs &amp; cURL</text>
+  <text x="60" y="476" class="mono" fill="#475569" font-size="11">OpenAI · Anthropic · HTTP</text>
+
+  <!-- ==================== COLUMN 2: AI GATEWAY CORE ==================== -->
+  <rect x="384" y="72" width="412" height="440" rx="14" fill="#FFFFFF" stroke="url(#coreStrokeLight)" stroke-width="1.8" />
+  <g transform="translate(404, 88)">
+    <rect width="28" height="28" rx="7" fill="#0F172A" />
+    <polygon points="14,5 20,10 20,18 14,23 8,18 8,10" fill="url(#prismIconLight)" />
+  </g>
+  <text x="442" y="102" class="sans" fill="#0F172A" font-size="14" font-weight="700">AI GATEWAY CORE</text>
+  <text x="442" y="117" class="mono" fill="#0284C7" font-size="10.5">:8787 · Node 22 · Hono · SQLite WAL</text>
+
+  <!-- Sub-section A: Inbound APIs -->
+  <rect x="404" y="134" width="372" height="140" rx="11" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <text x="420" y="156" class="sans" fill="#64748B" font-size="11" font-weight="700" letter-spacing="0.6">INBOUND APIs</text>
+
+  <!-- API Pill 1 -->
+  <rect x="418" y="168" width="166" height="44" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+  <text x="428" y="186" class="mono" fill="#0369A1" font-size="11.5" font-weight="600">/v1/chat/completions</text>
+  <text x="428" y="203" class="sans" fill="#475569" font-size="10.5">OpenAI Chat · SSE · Tools</text>
+
+  <!-- API Pill 2 -->
+  <rect x="596" y="168" width="166" height="44" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+  <text x="606" y="186" class="mono" fill="#0E7490" font-size="11.5" font-weight="600">/v1/responses</text>
+  <text x="606" y="203" class="sans" fill="#475569" font-size="10.5">Responses Pass-Through</text>
+
+  <!-- API Pill 3 -->
+  <rect x="418" y="220" width="166" height="44" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+  <text x="428" y="238" class="mono" fill="#6D28D9" font-size="11.5" font-weight="600">/v1/messages</text>
+  <text x="428" y="255" class="sans" fill="#475569" font-size="10.5">Anthropic Fast-Path &amp; IR</text>
+
+  <!-- API Pill 4 -->
+  <rect x="596" y="220" width="166" height="44" rx="8" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1" />
+  <text x="606" y="238" class="mono" fill="#7C3AED" font-size="11.5" font-weight="600">/admin/*</text>
+  <text x="606" y="255" class="sans" fill="#475569" font-size="10.5">Dynamic DB &amp; CLI Proxy</text>
+
+  <!-- Sub-section B: Core Pipeline -->
+  <rect x="404" y="288" width="372" height="204" rx="11" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <text x="420" y="310" class="sans" fill="#64748B" font-size="11" font-weight="700" letter-spacing="0.6">CORE PIPELINE</text>
+
+  <!-- Pipeline Row 1 -->
+  <rect x="418" y="322" width="344" height="28" rx="6" fill="#FFFFFF" stroke="#E2E8F0" />
+  <circle cx="432" cy="336" r="3.5" fill="#0891B2" />
+  <text x="444" y="340" class="sans" fill="#0F172A" font-size="12" font-weight="600">Virtual Keys</text>
+  <text x="576" y="340" class="sans" fill="#475569" font-size="11.5">SHA-256 · RPM &amp; budget caps</text>
+
+  <!-- Pipeline Row 2 -->
+  <rect x="418" y="355" width="344" height="28" rx="6" fill="#FFFFFF" stroke="#E2E8F0" />
+  <circle cx="432" cy="369" r="3.5" fill="#0284C7" />
+  <text x="444" y="373" class="sans" fill="#0F172A" font-size="12" font-weight="600">Alias Router</text>
+  <text x="576" y="373" class="sans" fill="#475569" font-size="11.5">Atomic SQLite hot-reload</text>
+
+  <!-- Pipeline Row 3 -->
+  <rect x="418" y="388" width="344" height="28" rx="6" fill="#FFFFFF" stroke="#E2E8F0" />
+  <circle cx="432" cy="402" r="3.5" fill="#4F46E5" />
+  <text x="444" y="406" class="sans" fill="#0F172A" font-size="12" font-weight="600">KeyPool</text>
+  <text x="576" y="406" class="sans" fill="#475569" font-size="11.5">Round-robin &amp; circuit breaker</text>
+
+  <!-- Pipeline Row 4 -->
+  <rect x="418" y="421" width="344" height="28" rx="6" fill="#FFFFFF" stroke="#E2E8F0" />
+  <circle cx="432" cy="435" r="3.5" fill="#7C3AED" />
+  <text x="444" y="439" class="sans" fill="#0F172A" font-size="12" font-weight="600">First-Byte Fallback</text>
+  <text x="576" y="439" class="sans" fill="#475569" font-size="11.5">Strict pre-SSE failover</text>
+
+  <!-- Pipeline Row 5 -->
+  <rect x="418" y="454" width="344" height="28" rx="6" fill="#FFFFFF" stroke="#E2E8F0" />
+  <circle cx="432" cy="468" r="3.5" fill="#059669" />
+  <text x="444" y="472" class="sans" fill="#0F172A" font-size="12" font-weight="600">Vault &amp; UsageQueue</text>
+  <text x="576" y="472" class="sans" fill="#475569" font-size="11.5">AES-256-GCM · Async SQLite</text>
+
+  <!-- ==================== COLUMN 3: UPSTREAMS ==================== -->
+  <rect x="860" y="72" width="312" height="440" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.25" />
+  <rect x="878" y="88" width="28" height="28" rx="7" fill="#EDE9FE" stroke="#C4B5FD" />
+  <path d="M885 104 C885 101 887 99 890 99 C891 96 894 95 897 97 C899 97 901 99 901 102 C901 104 899 106 897 106 L888 106 C886 106 885 105 885 104 Z" stroke="#7C3AED" stroke-width="1.6" stroke-linejoin="round" />
+  <text x="916" y="102" class="sans" fill="#0F172A" font-size="13.5" font-weight="700">UPSTREAMS</text>
+  <text x="916" y="117" class="mono" fill="#64748B" font-size="10.5">Cloud APIs &amp; Local CLIs</text>
+
+  <!-- Upstream Card A: Official APIs -->
+  <rect x="878" y="134" width="276" height="164" rx="11" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1" />
+  <text x="894" y="158" class="sans" fill="#0F172A" font-size="13" font-weight="700">Official &amp; Compat APIs</text>
+  <text x="894" y="174" class="sans" fill="#64748B" font-size="11">Direct HTTPS · Streaming SSE</text>
+
+  <!-- Provider Chips 2x2 -->
+  <rect x="894" y="188" width="118" height="42" rx="8" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="953" y="207" text-anchor="middle" class="sans" fill="#0F172A" font-size="12" font-weight="600">OpenAI</text>
+  <text x="953" y="222" text-anchor="middle" class="mono" fill="#64748B" font-size="10">Chat · Responses</text>
+
+  <rect x="1020" y="188" width="118" height="42" rx="8" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="1079" y="207" text-anchor="middle" class="sans" fill="#0F172A" font-size="12" font-weight="600">Anthropic</text>
+  <text x="1079" y="222" text-anchor="middle" class="mono" fill="#64748B" font-size="10">Messages API</text>
+
+  <rect x="894" y="240" width="118" height="42" rx="8" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="953" y="259" text-anchor="middle" class="sans" fill="#0F172A" font-size="12" font-weight="600">Google Gemini</text>
+  <text x="953" y="274" text-anchor="middle" class="mono" fill="#64748B" font-size="10">x-goog-api-key</text>
+
+  <rect x="1020" y="240" width="118" height="42" rx="8" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="1079" y="259" text-anchor="middle" class="sans" fill="#0F172A" font-size="12" font-weight="600">OpenRouter</text>
+  <text x="1079" y="274" text-anchor="middle" class="mono" fill="#64748B" font-size="10">Ollama · Zen · Go</text>
+
+  <!-- Upstream Card B: Host CLI Bridge -->
+  <rect x="878" y="314" width="276" height="178" rx="11" fill="#F5F3FF" stroke="url(#bridgeStrokeLight)" stroke-width="1.4" />
+  <text x="894" y="338" class="sans" fill="#0F172A" font-size="13" font-weight="700">Host CLI Bridge Sidecar</text>
+  <rect x="1090" y="322" width="48" height="20" rx="6" fill="#EDE9FE" stroke="#C4B5FD" />
+  <text x="1114" y="336" text-anchor="middle" class="mono" fill="#6D28D9" font-size="10.5" font-weight="600">:8790</text>
+
+  <!-- 5 CLI Badges -->
+  <rect x="894" y="352" width="48" height="24" rx="6" fill="#FFFFFF" stroke="#7DD3FC" />
+  <text x="918" y="368" text-anchor="middle" class="mono" fill="#0369A1" font-size="11" font-weight="600">agy</text>
+
+  <rect x="948" y="352" width="60" height="24" rx="6" fill="#FFFFFF" stroke="#7DD3FC" />
+  <text x="978" y="368" text-anchor="middle" class="mono" fill="#0369A1" font-size="11" font-weight="600">claude</text>
+
+  <rect x="1014" y="352" width="60" height="24" rx="6" fill="#FFFFFF" stroke="#7DD3FC" />
+  <text x="1044" y="368" text-anchor="middle" class="mono" fill="#0369A1" font-size="11" font-weight="600">gemini</text>
+
+  <rect x="894" y="382" width="60" height="24" rx="6" fill="#FFFFFF" stroke="#C4B5FD" />
+  <text x="924" y="398" text-anchor="middle" class="mono" fill="#6D28D9" font-size="11" font-weight="600">codex</text>
+
+  <rect x="960" y="382" width="76" height="24" rx="6" fill="#FFFFFF" stroke="#C4B5FD" />
+  <text x="998" y="398" text-anchor="middle" class="mono" fill="#6D28D9" font-size="11" font-weight="600">opencode</text>
+
+  <!-- Feature bullets -->
+  <text x="894" y="428" class="sans" fill="#1E293B" font-size="11.5">• Multi-Account Pool (429/401 rotation)</text>
+  <text x="894" y="450" class="sans" fill="#1E293B" font-size="11.5">• v1.4 OpenAI tool_calls &amp; SSE streaming</text>
+  <text x="894" y="472" class="sans" fill="#475569" font-size="11.5">• Hardened shell: false + stdin-only</text>
+
+  <!-- ==================== CURVED CONNECTORS ==================== -->
+  <path d="M 320 202 C 348 202, 352 246, 380 246" stroke="#0284C7" stroke-width="2" marker-end="url(#headBlue)" />
+  <path d="M 320 292 L 380 292" stroke="#0284C7" stroke-width="2" marker-end="url(#headBlue)" />
+  <path d="M 320 382 C 348 382, 352 338, 380 338" stroke="#0284C7" stroke-width="2" marker-end="url(#headBlue)" />
+
+  <path d="M 796 246 C 828 246, 828 216, 856 216" stroke="#6366F1" stroke-width="2" marker-end="url(#headIndigo)" />
+  <path d="M 796 356 C 828 356, 828 402, 856 402" stroke="#6366F1" stroke-width="2" marker-end="url(#headIndigo)" />
+</svg>

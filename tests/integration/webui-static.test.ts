@@ -61,6 +61,12 @@ describe('Web UI static serving, SPA fallback & redirects', () => {
       'body { background: #f7f8fa; }',
       'utf-8',
     );
+    writeFileSync(
+      path.join(distDir, 'favicon.svg'),
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"></svg>',
+      'utf-8',
+    );
+    writeFileSync(path.join(distDir, 'app-icon.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
     return distDir;
   }
 
@@ -112,6 +118,16 @@ describe('Web UI static serving, SPA fallback & redirects', () => {
     expect(cssRes.status).toBe(200);
     expect(cssRes.headers.get('content-type')).toContain('text/css');
     expect(await cssRes.text()).toBe('body { background: #f7f8fa; }');
+
+    // Public branding assets (favicon.svg and app-icon.jpg) return 200 with exact MIME types
+    const faviconRes = await app.request('/ui/favicon.svg');
+    expect(faviconRes.status).toBe(200);
+    expect(faviconRes.headers.get('content-type')).toContain('image/svg+xml');
+    expect(await faviconRes.text()).toContain('<svg');
+
+    const iconRes = await app.request('/ui/app-icon.jpg');
+    expect(iconRes.status).toBe(200);
+    expect(iconRes.headers.get('content-type')).toContain('image/jpeg');
 
     // Missing assets under /ui/assets/* return 404 instead of SPA index.html
     for (const missingAsset of ['/ui/assets/missing.js', '/ui/assets/missing.css']) {

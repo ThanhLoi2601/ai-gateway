@@ -48,15 +48,17 @@ function SidebarContent({ currentRoute, onNavigate, onLogout, authMode }: Sideba
   return (
     <div className="flex h-full flex-col">
       <div className="flex h-14 items-center gap-2.5 border-b border-[#e2e6ee] px-4">
-        <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#111827] text-xs font-semibold text-white">
-          AG
-        </div>
+        <img
+          src="/ui/app-icon.jpg"
+          alt="AI Gateway"
+          className="h-8 w-8 shrink-0 rounded-xl object-cover shadow-xs ring-1 ring-[#111827]/10"
+        />
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold leading-tight text-[#111827]">
             AI Gateway
           </div>
           <div className="truncate text-[11px] leading-tight text-[#6b7280]">
-            Control plane v1.3
+            Control plane v1.4
           </div>
         </div>
       </div>
@@ -184,6 +186,11 @@ export function Shell({ currentRoute, onNavigate, onLogout, authMode, children }
             >
               <Menu className="h-5 w-5" />
             </button>
+            <img
+              src="/ui/app-icon.jpg"
+              alt="AI Gateway"
+              className="h-6 w-6 shrink-0 rounded-lg object-cover ring-1 ring-[#111827]/10"
+            />
             <span className="text-sm font-semibold text-[#111827]">AI Gateway</span>
           </div>
           <button

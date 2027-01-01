@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#1E1B4B" />
+    </linearGradient>
+    <linearGradient id="prism" x1="20" y1="12" x2="44" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="45%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+    <linearGradient id="prismFacet" x1="32" y1="12" x2="44" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5F3FC" stop-opacity="0.7" />
+      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.85" />
+    </linearGradient>
+    <linearGradient id="traceLeft" x1="8" y1="32" x2="22" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="traceRight" x1="42" y1="32" x2="56" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#A78BFA" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded dark slate container -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)" stroke="#334155" stroke-width="1.5" />
+
+  <!-- Left circuit traces (cyan) -->
+  <path
+    d="M9 22H16L20 26M9 32H20M9 42H16L20 38"
+    stroke="url(#traceLeft)"
+    stroke-width="2.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Right circuit traces (violet) -->
+  <path
+    d="M55 22H48L44 26M55 32H44M55 42H48L44 38"
+    stroke="url(#traceRight)"
+    stroke-width="2.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Central faceted crystal prism -->
+  <polygon points="32,11 44,21 44,43 32,53 20,43 20,21" fill="url(#prism)" />
+  <polygon points="32,11 44,21 44,43 32,53" fill="url(#prismFacet)" />
+  <polygon points="32,17 39,23 39,41 32,47 25,41 25,23" fill="#E0F2FE" fill-opacity="0.22" />
+  <path
+    d="M32 11V53M20 21L32 27L44 21M20 43L32 37L44 43"
+    stroke="#F8FAFC"
+    stroke-opacity="0.45"
+    stroke-width="1.2"
+    stroke-linejoin="round"
+  />
+</svg>

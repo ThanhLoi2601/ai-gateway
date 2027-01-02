@@ -36,6 +36,9 @@ const PLAYGROUND_VIRTUAL_KEY: AuthenticatedVirtualKey = {
   name: ADMIN_PLAYGROUND_KEY_NAME,
   keyPrefix: ADMIN_PLAYGROUND_KEY_PREFIX,
   allowedModels: null,
+  rpmLimit: null,
+  maxUsdPerDay: null,
+  maxUsdPerMonth: null,
   rateLimitRpm: null,
   monthlyBudgetUsd: null,
 };
@@ -118,6 +121,7 @@ export async function handlePlaygroundChat(
         requestedModel: body.model,
         virtualKey: PLAYGROUND_VIRTUAL_KEY,
         usageSource: 'playground',
+        traceEndpoint: '/admin/playground/chat',
         signal: c.req.raw.signal,
       });
 
@@ -250,6 +254,7 @@ export async function handlePlaygroundChat(
       requestedModel: body.model,
       virtualKey: PLAYGROUND_VIRTUAL_KEY,
       usageSource: 'playground',
+      traceEndpoint: '/admin/playground/chat',
       signal: c.req.raw.signal,
     });
 

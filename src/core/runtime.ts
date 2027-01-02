@@ -14,12 +14,14 @@ import {
   type ProviderCredentialRow,
   type ProviderRow,
   modelAliases,
+  modelPricing,
   providerCredentials,
   providers,
 } from '../db/schema.js';
 import { decryptSecret } from '../security/crypto.js';
 import type { Logger } from '../security/redaction.js';
 import { KeyPool, type KeyPoolKeyConfig, type KeyPoolProviderConfig } from './key-pool.js';
+import { DEFAULT_MODEL_PRICING, PricingCatalog } from './pricing.js';
 import { GatewayRouter } from './router.js';
 
 export type ConfigSource = 'yaml' | 'db' | 'override';
@@ -57,6 +59,7 @@ export interface RuntimeSnapshot {
   gatewayConfig: GatewayConfig;
   router: GatewayRouter;
   keyPool: KeyPool;
+  pricingCatalog: PricingCatalog;
   loadedAt: number;
 }
 
@@ -160,6 +163,7 @@ export class GatewayRuntime {
     const dbProviderRows = this.db.select().from(providers).all();
     const dbCredRows = this.db.select().from(providerCredentials).all();
     const dbAliasRows = this.db.select().from(modelAliases).all();
+    const dbPricingRows = this.db.select().from(modelPricing).all();
 
     const dbProvidersById = new Map<string, ProviderRow>();
     for (const row of dbProviderRows) {
@@ -395,6 +399,7 @@ export class GatewayRuntime {
 
     const loadedAt = this.now();
     const router = new GatewayRouter(gatewayConfig, Math.floor(loadedAt / 1000));
+    const pricingCatalog = new PricingCatalog(dbPricingRows, DEFAULT_MODEL_PRICING);
     this.versionCounter += 1;
 
     return {
@@ -405,6 +410,7 @@ export class GatewayRuntime {
       gatewayConfig,
       router,
       keyPool,
+      pricingCatalog,
       loadedAt,
     };
   }

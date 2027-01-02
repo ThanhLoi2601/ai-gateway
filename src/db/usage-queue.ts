@@ -30,7 +30,14 @@ export interface UsageRecordInput {
   cacheWriteTokens?: number;
   costUsd?: number;
   source?: UsageSource;
+  traceJson?: string | null;
   createdAt?: number;
+}
+
+export interface UsageEnqueueEvent {
+  virtualKeyId: string;
+  costUsd: number;
+  createdAt: number;
 }
 
 export interface UsageQueueOptions {
@@ -40,6 +47,7 @@ export interface UsageQueueOptions {
   batchSize?: number;
   flushIntervalMs?: number;
   maxQueueSize?: number;
+  onEnqueue?: (event: UsageEnqueueEvent) => void;
 }
 
 interface NormalizedUsageRecord {
@@ -62,6 +70,7 @@ interface NormalizedUsageRecord {
   cacheWriteTokens: number;
   costUsd: number;
   source: UsageSource;
+  traceJson: string | null;
   createdAt: number;
 }
 
@@ -72,6 +81,7 @@ export class UsageQueue {
   private readonly batchSize: number;
   private readonly flushIntervalMs: number;
   private readonly maxQueueSize: number;
+  private readonly enqueueListeners: Array<(event: UsageEnqueueEvent) => void> = [];
   private pending: NormalizedUsageRecord[] = [];
   private timer: NodeJS.Timeout | null = null;
   private microtaskScheduled = false;
@@ -86,6 +96,13 @@ export class UsageQueue {
       this.batchSize,
       options.maxQueueSize ?? DEFAULT_USAGE_MAX_QUEUE_SIZE,
     );
+    if (options.onEnqueue) {
+      this.enqueueListeners.push(options.onEnqueue);
+    }
+  }
+
+  addEnqueueListener(listener: (event: UsageEnqueueEvent) => void): void {
+    this.enqueueListeners.push(listener);
   }
 
   enqueue(record: UsageRecordInput): void {
@@ -113,8 +130,24 @@ export class UsageQueue {
         cacheWriteTokens: Math.max(0, Math.round(record.cacheWriteTokens ?? 0)),
         costUsd: Math.max(0, record.costUsd ?? 0),
         source: record.source ?? 'api',
+        traceJson: record.traceJson ?? null,
         createdAt: record.createdAt ?? Date.now(),
       };
+
+      if (normalized.costUsd > 0 && this.enqueueListeners.length > 0) {
+        const event: UsageEnqueueEvent = {
+          virtualKeyId: normalized.virtualKeyId,
+          costUsd: normalized.costUsd,
+          createdAt: normalized.createdAt,
+        };
+        for (const listener of this.enqueueListeners) {
+          try {
+            listener(event);
+          } catch (listenerError) {
+            this.logger?.warn('usage_queue_enqueue_listener_failed', { error: listenerError });
+          }
+        }
+      }
 
       if (this.pending.length >= this.maxQueueSize) {
         this.pending.shift();

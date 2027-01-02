@@ -5,10 +5,12 @@ import { serve } from '@hono/node-server';
 import { createApp } from './app.js';
 import { loadAppConfig, loadDotEnvIfExists } from './config/loader.js';
 import type { AppConfig } from './config/schema.js';
-import { seedDefaultPricing } from './core/pricing.js';
+import { BudgetGuard, getUtcMonthStartMs } from './core/budget-guard.js';
+import { SlidingWindowRateLimiter } from './core/rate-limiter.js';
 import { GatewayRuntime } from './core/runtime.js';
 import { type DatabaseConnection, createDatabase } from './db/client.js';
 import { runMigrations } from './db/migrate.js';
+import { LogRetentionService } from './db/retention.js';
 import { UsageQueue, type UsageQueueOptions } from './db/usage-queue.js';
 import { type Logger, createLogger } from './security/redaction.js';
 
@@ -58,6 +60,8 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
   let app: ReturnType<typeof createApp>;
   let runtime: GatewayRuntime;
   let usageQueue: UsageQueue;
+  let vkeyRateLimiter: SlidingWindowRateLimiter | undefined;
+  let logRetention: LogRetentionService | undefined;
   let resolveReady!: (info: { address: string; port: number }) => void;
   let rejectReady!: (error: unknown) => void;
   let readySettled = false;
@@ -79,7 +83,6 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
 
   try {
     runMigrations(dbConn.db);
-    seedDefaultPricing(dbConn.db);
     usageQueue = new UsageQueue({
       db: dbConn.db,
       sqlite: dbConn.sqlite,
@@ -88,6 +91,25 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
       flushIntervalMs: options.usageQueueOptions?.flushIntervalMs,
       maxQueueSize: options.usageQueueOptions?.maxQueueSize,
     });
+
+    vkeyRateLimiter = new SlidingWindowRateLimiter({ enableCleanupTimer: true });
+    const budgetGuard = new BudgetGuard({
+      db: dbConn.db,
+      usageQueue,
+    });
+    logRetention = new LogRetentionService({
+      db: dbConn.db,
+      sqlite: dbConn.sqlite,
+      envRetentionDays: config.env.LOG_RETENTION_DAYS,
+      yamlRetentionDays: config.gateway.logs?.retentionDays,
+      logger,
+      onPruned: (cutoffMs) => {
+        if (cutoffMs >= getUtcMonthStartMs(Date.now())) {
+          budgetGuard.invalidateAll();
+        }
+      },
+    });
+    logRetention.startScheduler();
 
     runtime = new GatewayRuntime({
       db: dbConn.db,
@@ -103,6 +125,9 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
       logger,
       runtime,
       usageQueue,
+      vkeyRateLimiter,
+      budgetGuard,
+      logRetention,
       fetchImpl: options.fetchImpl,
     });
 
@@ -132,6 +157,8 @@ export function startServer(options: StartServerOptions = {}): GatewayServerHand
       return;
     }
     resourcesClosed = true;
+    logRetention?.stop();
+    vkeyRateLimiter?.stop();
     usageQueue.stop();
     dbConn.close();
   };

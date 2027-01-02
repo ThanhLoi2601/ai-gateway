@@ -17,9 +17,11 @@ import {
   providerTimeoutMsSchema,
   providerTypeSchema,
 } from '../config/schema.js';
+import type { BudgetGuard } from '../core/budget-guard.js';
 import type { GatewayExecutor } from '../core/executor.js';
 import type { CredentialHealthSnapshot, KeyPool } from '../core/key-pool.js';
 import { PROVIDER_PRESETS } from '../core/presets.js';
+import type { SlidingWindowRateLimiter } from '../core/rate-limiter.js';
 import type {
   ConfigSource,
   EffectiveProviderConfig,
@@ -27,10 +29,25 @@ import type {
   RuntimeSnapshot,
 } from '../core/runtime.js';
 import type { AppDatabase } from '../db/client.js';
-import { modelAliases, providerCredentials, providers } from '../db/schema.js';
+import {
+  type LogRetentionService,
+  MAX_LOG_RETENTION_DAYS,
+  PruneInProgressError,
+} from '../db/retention.js';
+import { modelAliases, modelPricing, providerCredentials, providers } from '../db/schema.js';
 import type { UsageSource } from '../db/usage-queue.js';
-import { type UsageStatusFilter, queryUsageLogs, queryUsageSummary } from '../db/usage.js';
-import { createVirtualKey, listVirtualKeys, revokeVirtualKey } from '../db/virtual-keys.js';
+import {
+  type UsageStatusFilter,
+  getUsageLogById,
+  queryUsageLogs,
+  queryUsageSummary,
+} from '../db/usage.js';
+import {
+  createVirtualKey,
+  listVirtualKeys,
+  revokeVirtualKey,
+  updateVirtualKey,
+} from '../db/virtual-keys.js';
 import { createAdminAuthMiddleware } from '../middleware/admin-auth.js';
 import type { GatewayVariables } from '../middleware/virtual-key-auth.js';
 import type { LoginRateLimiter } from '../security/admin-session.js';
@@ -45,8 +62,73 @@ const DEFAULT_CREDENTIAL_TEST_TIMEOUT_MS = 10000;
 const createVirtualKeyBodySchema = z.object({
   name: z.string().trim().min(1, 'name must not be empty').max(128),
   allowedModels: z.array(z.string().trim().min(1)).nullable().optional(),
+  rpmLimit: z.number().int().positive().nullable().optional(),
+  maxUsdPerDay: z.number().finite().positive().nullable().optional(),
+  maxUsdPerMonth: z.number().finite().positive().nullable().optional(),
   rateLimitRpm: z.number().int().positive().nullable().optional(),
-  monthlyBudgetUsd: z.number().nonnegative().nullable().optional(),
+  monthlyBudgetUsd: z.number().finite().nonnegative().nullable().optional(),
+});
+
+const patchVirtualKeyBodySchema = z.object({
+  name: z.string().trim().min(1, 'name must not be empty').max(128).optional(),
+  allowedModels: z.array(z.string().trim().min(1)).nullable().optional(),
+  rpmLimit: z.number().int().positive().nullable().optional(),
+  maxUsdPerDay: z.number().finite().positive().nullable().optional(),
+  maxUsdPerMonth: z.number().finite().positive().nullable().optional(),
+  rateLimitRpm: z.number().int().positive().nullable().optional(),
+  monthlyBudgetUsd: z.number().finite().nonnegative().nullable().optional(),
+  isActive: z.boolean().optional(),
+});
+
+const patchRetentionBodySchema = z.object({
+  retentionDays: z.number().int().min(0).max(MAX_LOG_RETENTION_DAYS),
+});
+
+const pruneLogsBodySchema = z
+  .object({
+    retentionDays: z.number().int().min(0).max(MAX_LOG_RETENTION_DAYS).optional(),
+    dryRun: z.boolean().optional().default(false),
+  })
+  .optional()
+  .default({});
+
+const providerPatternSchema = z
+  .string()
+  .trim()
+  .refine(
+    (value) => value === '*' || /^[a-z0-9][a-z0-9_-]{0,63}$/.test(value),
+    'providerPattern must be "*" or a valid provider id/type',
+  );
+
+const modelPatternSchema = z
+  .string()
+  .trim()
+  .min(1, 'modelPattern must not be empty')
+  .max(128)
+  .refine(
+    (value) =>
+      !/\s/.test(value) && (!value.includes('*') || value.indexOf('*') === value.length - 1),
+    'modelPattern must not contain whitespace and may only use "*" as a trailing wildcard',
+  );
+
+const pricePer1mSchema = z.number().finite().nonnegative();
+
+const createPricingBodySchema = z.object({
+  providerPattern: providerPatternSchema,
+  modelPattern: modelPatternSchema,
+  inputPer1m: pricePer1mSchema,
+  outputPer1m: pricePer1mSchema,
+  cacheReadPer1m: pricePer1mSchema.optional().default(0),
+  cacheWritePer1m: pricePer1mSchema.optional().default(0),
+  isActive: z.boolean().optional().default(true),
+});
+
+const patchPricingBodySchema = z.object({
+  inputPer1m: pricePer1mSchema.optional(),
+  outputPer1m: pricePer1mSchema.optional(),
+  cacheReadPer1m: pricePer1mSchema.optional(),
+  cacheWritePer1m: pricePer1mSchema.optional(),
+  isActive: z.boolean().optional(),
 });
 
 const createProviderBodySchema = z.object({
@@ -104,6 +186,9 @@ export interface AdminRoutesOptions {
   cookieSecure?: boolean;
   trustProxy?: boolean;
   rateLimiter?: LoginRateLimiter;
+  vkeyRateLimiter?: SlidingWindowRateLimiter;
+  budgetGuard?: BudgetGuard;
+  logRetention?: LogRetentionService;
   now?: () => number;
   runtime?: GatewayRuntime;
   keyPool?: KeyPool;
@@ -400,8 +485,82 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
   });
 
   admin.get('/virtual-keys', (c) => {
-    const keys = listVirtualKeys(options.db);
+    const keys = listVirtualKeys(options.db).map((key) => {
+      const spend = options.budgetGuard?.getSpend(key.id) ?? {
+        spentTodayUsd: 0,
+        spentMonthUsd: 0,
+      };
+      const currentRpm = options.vkeyRateLimiter?.getCurrentRpm(key.id) ?? 0;
+      return {
+        ...key,
+        usage: {
+          spentTodayUsd: spend.spentTodayUsd,
+          spentMonthUsd: spend.spentMonthUsd,
+          currentRpm,
+        },
+      };
+    });
     return c.json({ data: keys }, 200);
+  });
+
+  admin.patch('/virtual-keys/:id', async (c) => {
+    const id = c.req.param('id');
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return sendErrorResponse(c, 400, {
+        message: 'Invalid JSON request body',
+        type: 'invalid_request_error',
+        code: 'invalid_json',
+      });
+    }
+
+    const parsed = patchVirtualKeyBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const fieldPath = firstIssue?.path.join('.') || null;
+      return sendErrorResponse(c, 400, {
+        message: firstIssue
+          ? `${fieldPath ?? 'body'}: ${firstIssue.message}`
+          : 'Invalid request body',
+        type: 'invalid_request_error',
+        code: 'invalid_request_body',
+        param: fieldPath,
+      });
+    }
+
+    const updated = updateVirtualKey(options.db, id, parsed.data, now());
+    if (!updated) {
+      return sendErrorResponse(c, 404, {
+        message: 'Virtual key not found',
+        type: 'not_found_error',
+        code: 'virtual_key_not_found',
+      });
+    }
+
+    options.budgetGuard?.invalidateKey(id);
+    if (parsed.data.rpmLimit === null || parsed.data.rateLimitRpm === null) {
+      options.vkeyRateLimiter?.clearKey(id);
+    }
+
+    const spend = options.budgetGuard?.getSpend(id) ?? {
+      spentTodayUsd: 0,
+      spentMonthUsd: 0,
+    };
+    const currentRpm = options.vkeyRateLimiter?.getCurrentRpm(id) ?? 0;
+
+    return c.json(
+      {
+        ...updated,
+        usage: {
+          spentTodayUsd: spend.spentTodayUsd,
+          spentMonthUsd: spend.spentMonthUsd,
+          currentRpm,
+        },
+      },
+      200,
+    );
   });
 
   admin.delete('/virtual-keys/:id', (c) => {
@@ -559,6 +718,123 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
       source,
     });
     return c.json(result, 200);
+  });
+
+  admin.get('/logs/retention', (c) => {
+    if (!options.logRetention) {
+      return sendErrorResponse(c, 503, {
+        message: 'Log retention service is not initialized',
+        type: 'api_error',
+        code: 'retention_unavailable',
+      });
+    }
+    return c.json(options.logRetention.getStatus(), 200);
+  });
+
+  admin.patch('/logs/retention', async (c) => {
+    if (!options.logRetention) {
+      return sendErrorResponse(c, 503, {
+        message: 'Log retention service is not initialized',
+        type: 'api_error',
+        code: 'retention_unavailable',
+      });
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return sendErrorResponse(c, 400, {
+        message: 'Invalid JSON request body',
+        type: 'invalid_request_error',
+        code: 'invalid_json',
+      });
+    }
+
+    const parsed = patchRetentionBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const fieldPath = firstIssue?.path.join('.') || null;
+      return sendErrorResponse(c, 400, {
+        message: firstIssue
+          ? `${fieldPath ?? 'body'}: ${firstIssue.message}`
+          : 'Invalid request body',
+        type: 'invalid_request_error',
+        code: 'invalid_request_body',
+        param: fieldPath,
+      });
+    }
+
+    const status = options.logRetention.setRetentionDays(parsed.data.retentionDays);
+    return c.json(status, 200);
+  });
+
+  admin.post('/logs/prune', async (c) => {
+    if (!options.logRetention) {
+      return sendErrorResponse(c, 503, {
+        message: 'Log retention service is not initialized',
+        type: 'api_error',
+        code: 'retention_unavailable',
+      });
+    }
+
+    let rawBody: unknown = {};
+    const rawText = await c.req.text();
+    if (rawText.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(rawText);
+      } catch {
+        return sendErrorResponse(c, 400, {
+          message: 'Invalid JSON request body',
+          type: 'invalid_request_error',
+          code: 'invalid_json',
+        });
+      }
+    }
+
+    const parsed = pruneLogsBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const fieldPath = firstIssue?.path.join('.') || null;
+      return sendErrorResponse(c, 400, {
+        message: firstIssue
+          ? `${fieldPath ?? 'body'}: ${firstIssue.message}`
+          : 'Invalid request body',
+        type: 'invalid_request_error',
+        code: 'invalid_request_body',
+        param: fieldPath,
+      });
+    }
+
+    try {
+      const result = await options.logRetention.prune({
+        retentionDays: parsed.data.retentionDays,
+        dryRun: parsed.data.dryRun,
+      });
+      return c.json(result, 200);
+    } catch (error) {
+      if (error instanceof PruneInProgressError) {
+        return sendErrorResponse(c, 409, {
+          message: 'A log prune operation is already in progress',
+          type: 'conflict_error',
+          code: 'prune_in_progress',
+        });
+      }
+      throw error;
+    }
+  });
+
+  admin.get('/logs/:id', (c) => {
+    const id = c.req.param('id');
+    const detail = getUsageLogById(options.db, id);
+    if (!detail) {
+      return sendErrorResponse(c, 404, {
+        message: 'Usage log not found',
+        type: 'not_found_error',
+        code: 'usage_log_not_found',
+      });
+    }
+    return c.json(detail, 200);
   });
 
   admin.get('/presets', (c) => {
@@ -1663,6 +1939,177 @@ export function createAdminRoutes(options: AdminRoutesOptions): Hono<{
     options.db.delete(modelAliases).where(eq(modelAliases.alias, aliasName)).run();
     runtime.reloadFromDb();
     return c.json({ alias: aliasName, deleted: true, restoredFromYaml: hasYamlFallback }, 200);
+  });
+
+  admin.get('/pricing', (c) => {
+    const runtime = requireRuntime(c);
+    if (runtime instanceof Response) {
+      return runtime;
+    }
+    return c.json(runtime.getSnapshot().pricingCatalog.getOverview(), 200);
+  });
+
+  admin.post('/pricing', async (c) => {
+    const runtime = requireRuntime(c);
+    if (runtime instanceof Response) {
+      return runtime;
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return sendErrorResponse(c, 400, {
+        message: 'Invalid JSON request body',
+        type: 'invalid_request_error',
+        code: 'invalid_json',
+      });
+    }
+
+    const parsed = createPricingBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const fieldPath = firstIssue?.path.join('.') || null;
+      return sendErrorResponse(c, 400, {
+        message: firstIssue
+          ? `${fieldPath ?? 'body'}: ${firstIssue.message}`
+          : 'Invalid request body',
+        type: 'invalid_request_error',
+        code: 'invalid_request_body',
+        param: fieldPath,
+      });
+    }
+
+    const id = randomUUID();
+    const ts = now();
+    try {
+      options.db
+        .insert(modelPricing)
+        .values({
+          id,
+          providerPattern: parsed.data.providerPattern,
+          modelPattern: parsed.data.modelPattern,
+          inputPer1m: parsed.data.inputPer1m,
+          outputPer1m: parsed.data.outputPer1m,
+          cacheReadPer1m: parsed.data.cacheReadPer1m,
+          cacheWritePer1m: parsed.data.cacheWritePer1m,
+          isActive: parsed.data.isActive ? 1 : 0,
+          updatedAt: ts,
+        })
+        .run();
+    } catch (error) {
+      if (isSqliteUniqueError(error)) {
+        return sendErrorResponse(c, 409, {
+          message: `Pricing rule for "${parsed.data.providerPattern}/${parsed.data.modelPattern}" already exists`,
+          type: 'conflict_error',
+          code: 'pricing_pattern_exists',
+        });
+      }
+      throw error;
+    }
+
+    const snapshot = runtime.reloadFromDb();
+    const created = snapshot.pricingCatalog.getOverview().custom.find((item) => item.id === id);
+    if (!created) {
+      return sendErrorResponse(c, 500, {
+        message: 'Failed to reload created pricing rule',
+        type: 'api_error',
+        code: 'reload_failed',
+      });
+    }
+    return c.json(created, 201);
+  });
+
+  admin.patch('/pricing/:id', async (c) => {
+    const runtime = requireRuntime(c);
+    if (runtime instanceof Response) {
+      return runtime;
+    }
+
+    const id = c.req.param('id');
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return sendErrorResponse(c, 400, {
+        message: 'Invalid JSON request body',
+        type: 'invalid_request_error',
+        code: 'invalid_json',
+      });
+    }
+
+    const parsed = patchPricingBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      const fieldPath = firstIssue?.path.join('.') || null;
+      return sendErrorResponse(c, 400, {
+        message: firstIssue
+          ? `${fieldPath ?? 'body'}: ${firstIssue.message}`
+          : 'Invalid request body',
+        type: 'invalid_request_error',
+        code: 'invalid_request_body',
+        param: fieldPath,
+      });
+    }
+
+    const existing = options.db.select().from(modelPricing).where(eq(modelPricing.id, id)).get();
+    if (!existing) {
+      return sendErrorResponse(c, 404, {
+        message: 'Pricing rule not found',
+        type: 'not_found_error',
+        code: 'pricing_not_found',
+      });
+    }
+
+    const patch = parsed.data;
+    options.db
+      .update(modelPricing)
+      .set({
+        inputPer1m: patch.inputPer1m ?? existing.inputPer1m,
+        outputPer1m: patch.outputPer1m ?? existing.outputPer1m,
+        cacheReadPer1m: patch.cacheReadPer1m ?? existing.cacheReadPer1m,
+        cacheWritePer1m: patch.cacheWritePer1m ?? existing.cacheWritePer1m,
+        isActive: patch.isActive !== undefined ? (patch.isActive ? 1 : 0) : existing.isActive,
+        updatedAt: now(),
+      })
+      .where(eq(modelPricing.id, id))
+      .run();
+
+    const snapshot = runtime.reloadFromDb();
+    const updated = snapshot.pricingCatalog.getOverview().custom.find((item) => item.id === id);
+    if (!updated) {
+      return sendErrorResponse(c, 500, {
+        message: 'Failed to reload updated pricing rule',
+        type: 'api_error',
+        code: 'reload_failed',
+      });
+    }
+    return c.json(updated, 200);
+  });
+
+  admin.delete('/pricing/:id', (c) => {
+    const runtime = requireRuntime(c);
+    if (runtime instanceof Response) {
+      return runtime;
+    }
+
+    const id = c.req.param('id');
+    const existing = options.db
+      .select({ id: modelPricing.id })
+      .from(modelPricing)
+      .where(eq(modelPricing.id, id))
+      .get();
+    if (!existing) {
+      return sendErrorResponse(c, 404, {
+        message: 'Pricing rule not found',
+        type: 'not_found_error',
+        code: 'pricing_not_found',
+      });
+    }
+
+    options.db.delete(modelPricing).where(eq(modelPricing.id, id)).run();
+    runtime.reloadFromDb();
+    return c.json({ id, deleted: true }, 200);
   });
 
   admin.post('/playground/chat', async (c) => {

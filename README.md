@@ -105,10 +105,12 @@ Prerequisites: **Node.js 22 LTS+** with `corepack` / `pnpm`.
 
 ```powershell
 # 1. Install dependencies & configure .env (set ADMIN_MASTER_KEY & ENCRYPTION_MASTER_KEY)
-corepack.cmd pnpm install && Copy-Item .env.example .env
+corepack.cmd pnpm install
+Copy-Item .env.example .env
 
 # 2. Build & start the AI Gateway (:8787)
-corepack.cmd pnpm build && corepack.cmd pnpm start
+corepack.cmd pnpm build
+corepack.cmd pnpm start
 
 # 3. (Optional) Start Host CLI Bridge (:8790) in a second terminal for 5 Pro CLIs
 corepack.cmd pnpm dev:bridge

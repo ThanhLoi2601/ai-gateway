@@ -503,6 +503,37 @@ async function main() {
     return;
   }
 
+  if (mode === 'tool-native-suppressed-long-stream') {
+    if (stdinText.includes('<repair_request>')) {
+      process.stdout.write(
+        `${JSON.stringify({ type: 'text_delta', text: 'UNEXPECTED_REPAIR_TRIGGERED' })}\n`,
+      );
+      return;
+    }
+    const overflowKind = process.env.FAKE_CLI_OVERFLOW_KIND || 'bytes';
+    const lines = [
+      JSON.stringify({
+        type: 'item.completed',
+        item: { type: 'command_execution', command: 'SECRET_OVERFLOW_CMD' },
+      }),
+    ];
+    if (overflowKind === 'events') {
+      for (let i = 0; i < 210; i += 1) {
+        lines.push(JSON.stringify({ type: 'text_delta', text: 'x' }));
+      }
+    } else {
+      const chunk4k = 'A'.repeat(4096);
+      for (let i = 0; i < 20; i += 1) {
+        lines.push(JSON.stringify({ type: 'text_delta', text: chunk4k }));
+      }
+    }
+    lines.push(JSON.stringify({ type: 'result', usage: { input_tokens: 20, output_tokens: 500 } }));
+    for (const line of lines) {
+      process.stdout.write(`${line}\n`);
+    }
+    return;
+  }
+
   if (mode === 'tool-native-suppressed-repair-hang') {
     if (!stdinText.includes('<repair_request>')) {
       await writeSplitUtf8(

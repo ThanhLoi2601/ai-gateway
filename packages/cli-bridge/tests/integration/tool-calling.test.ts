@@ -1232,4 +1232,38 @@ describe('cli-bridge v1.4 tool calling integration', () => {
       ),
     ).toBe(true);
   }, 15000);
+
+  it('flushes heldAutoEvents early when post-suppression stream exceeds byte (64KB) or event (200) cap without unbounded buffering', async () => {
+    for (const [overflowKind, expectedLen] of [
+      ['bytes', 20 * 4096],
+      ['events', 210],
+    ] as const) {
+      const { baseUrl } = await boot(makeAllDriversConfig({ maxRepairAttempts: 1 }), {
+        ...process.env,
+        FAKE_CLI_MODE: 'tool-native-suppressed-long-stream',
+        FAKE_CLI_OVERFLOW_KIND: overflowKind,
+      });
+
+      const res = await fetch(`${baseUrl}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'codex/gpt-5',
+          stream: true,
+          tools: SAMPLE_TOOLS,
+          tool_choice: 'auto',
+          messages: [{ role: 'user', content: 'Long output after suppressed native tool' }],
+        }),
+      });
+      expect(res.status).toBe(200);
+      const rawSse = await res.text();
+      const sse = parseOpenAiSse(rawSse);
+      expect(sse.hasDone).toBe(true);
+      expect(sse.finishReason).toBe('stop');
+      expect(sse.toolCalls).toEqual([]);
+      expect(sse.content).not.toContain('UNEXPECTED_REPAIR_TRIGGERED');
+      expect(rawSse).not.toContain('SECRET_OVERFLOW_CMD');
+      expect(sse.content.length).toBe(expectedLen);
+    }
+  }, 15000);
 });

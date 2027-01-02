@@ -40,6 +40,12 @@
 
 Manage providers, encrypted keys, 1-click CLI accounts, 3-dropdown model aliases, virtual keys, live chat testing, and request logs from **`http://localhost:8787/ui/`** — zero YAML required.
 
+<p align="center">
+  <img src="docs/assets/demo/ai-gateway-demo.gif" alt="AI Gateway Live Control Plane Walkthrough — Overview, 1-Click CLI Accounts, 3-Dropdown Alias Routing, Chat Playground & Request Logs" width="100%" />
+  <br />
+  <em><strong>Live Control Plane Walkthrough (v1.4):</strong> Overview metrics &rarr; 5 Pro CLI accounts &rarr; 3-dropdown alias routing &rarr; live Markdown Playground &rarr; Request Logs.</em>
+</p>
+
 <table>
   <tr>
     <td width="50%" align="center">

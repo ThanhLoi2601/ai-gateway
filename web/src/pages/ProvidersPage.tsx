@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  DollarSign,
   GitBranch,
   KeyRound,
   Pencil,
@@ -24,6 +25,7 @@ import {
   type CliBridgeCatalogState,
   CliTargetPicker,
 } from '../components/providers/CliTargetPicker';
+import { PricingTab } from '../components/providers/PricingTab';
 import {
   ApiError,
   createAlias,
@@ -32,6 +34,7 @@ import {
   deleteAlias,
   deleteCredential,
   deleteProvider,
+  getPricingOverview,
   listAliases,
   listCliAccounts,
   listCliBridgeModels,
@@ -58,12 +61,13 @@ import type {
   ConfigSource,
   CredentialItem,
   CredentialTestResult,
+  PricingOverview,
   ProviderItem,
   ProviderPreset,
   ProviderType,
 } from '../lib/types';
 
-type SubTab = 'providers' | 'credentials' | 'aliases';
+type SubTab = 'providers' | 'credentials' | 'aliases' | 'pricing';
 
 interface HeaderRow {
   rowId: string;
@@ -148,6 +152,8 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [credentials, setCredentials] = useState<CredentialItem[]>([]);
   const [aliases, setAliases] = useState<AliasItem[]>([]);
+  const [pricingOverview, setPricingOverview] = useState<PricingOverview | null>(null);
+  const [pricingAddTrigger, setPricingAddTrigger] = useState(0);
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -219,11 +225,12 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
     setLoading(true);
     setErrorMessage(null);
     try {
-      const [provRes, credRes, aliasRes, presetRes] = await Promise.all([
+      const [provRes, credRes, aliasRes, presetRes, pricingRes] = await Promise.all([
         listProviders(signal),
         listCredentials(undefined, signal),
         listAliases(signal),
         listPresets(signal),
+        getPricingOverview(signal).catch(() => null),
       ]);
       if (signal?.aborted) {
         return;
@@ -232,6 +239,7 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
       setCredentials(credRes);
       setAliases(aliasRes);
       setPresets(presetRes);
+      setPricingOverview(pricingRes);
       setNowMs(Date.now());
 
       const pendingLink = initialDeepLinkRef.current;
@@ -826,6 +834,12 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
                 icon: KeyRound,
               },
               { id: 'aliases', label: 'Model aliases', count: aliases.length, icon: GitBranch },
+              {
+                id: 'pricing',
+                label: 'Pricing',
+                count: pricingOverview?.effective.length ?? 0,
+                icon: DollarSign,
+              },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
@@ -899,7 +913,7 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
                 Add key
               </button>
             </>
-          ) : (
+          ) : activeTab === 'aliases' ? (
             <button
               type="button"
               onClick={openCreateAliasModal}
@@ -908,6 +922,15 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
             >
               <Plus className="h-3.5 w-3.5" />
               Create alias
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setPricingAddTrigger((prev) => prev + 1)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1e40af]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add pricing rule
             </button>
           )}
         </div>
@@ -1415,6 +1438,16 @@ export function ProvidersPage({ onNavigate }: ProvidersPageProps = {}) {
             </div>
           )}
         </div>
+      ) : null}
+
+      {activeTab === 'pricing' ? (
+        <PricingTab
+          overview={pricingOverview}
+          loading={loading}
+          providerIds={providers.map((item) => item.id)}
+          onChanged={() => loadAll()}
+          externalAddTrigger={pricingAddTrigger}
+        />
       ) : null}
 
       {/* Preset Picker Modal */}

@@ -13,18 +13,27 @@ import type {
   CreateAliasPayload,
   CreateCliAccountPayload,
   CreateCredentialPayload,
+  CreatePricingRulePayload,
   CreateProviderPayload,
   CreateVirtualKeyPayload,
   CreatedVirtualKey,
   CredentialItem,
   CredentialTestResult,
+  DynamicPricingRule,
+  LogRetentionStatus,
   LoginResponse,
   PatchAliasPayload,
   PatchCliAccountPayload,
   PatchCredentialPayload,
+  PatchPricingRulePayload,
   PatchProviderPayload,
+  PatchVirtualKeyPayload,
+  PricingOverview,
   ProviderItem,
   ProviderPreset,
+  PruneLogsPayload,
+  PruneLogsResult,
+  UsageLogDetail,
   UsageLogsPage,
   UsageSource,
   UsageSummaryReport,
@@ -277,6 +286,28 @@ export function getUsageLogs(
   return apiRequest<UsageLogsPage>(`/admin/logs${buildQuery(filters)}`, { signal });
 }
 
+export function getUsageLogDetail(id: string, signal?: AbortSignal): Promise<UsageLogDetail> {
+  return apiRequest<UsageLogDetail>(`/admin/logs/${encodeURIComponent(id)}`, { signal });
+}
+
+export function getLogRetention(signal?: AbortSignal): Promise<LogRetentionStatus> {
+  return apiRequest<LogRetentionStatus>('/admin/logs/retention', { signal });
+}
+
+export function patchLogRetention(retentionDays: number): Promise<LogRetentionStatus> {
+  return apiRequest<LogRetentionStatus>('/admin/logs/retention', {
+    method: 'PATCH',
+    body: { retentionDays },
+  });
+}
+
+export function pruneLogs(payload: PruneLogsPayload = {}): Promise<PruneLogsResult> {
+  return apiRequest<PruneLogsResult>('/admin/logs/prune', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
 // Virtual Keys
 export async function listVirtualKeys(signal?: AbortSignal): Promise<VirtualKeySummary[]> {
   const res = await apiRequest<{ data: VirtualKeySummary[] }>('/admin/virtual-keys', { signal });
@@ -286,6 +317,16 @@ export async function listVirtualKeys(signal?: AbortSignal): Promise<VirtualKeyS
 export function createVirtualKey(payload: CreateVirtualKeyPayload): Promise<CreatedVirtualKey> {
   return apiRequest<CreatedVirtualKey>('/admin/virtual-keys', {
     method: 'POST',
+    body: payload,
+  });
+}
+
+export function patchVirtualKey(
+  id: string,
+  payload: PatchVirtualKeyPayload,
+): Promise<VirtualKeySummary> {
+  return apiRequest<VirtualKeySummary>(`/admin/virtual-keys/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
     body: payload,
   });
 }
@@ -405,6 +446,34 @@ export function deleteAlias(
     `/admin/aliases/${encodeURIComponent(alias)}`,
     { method: 'DELETE' },
   );
+}
+
+// Dynamic Pricing (v1.5)
+export function getPricingOverview(signal?: AbortSignal): Promise<PricingOverview> {
+  return apiRequest<PricingOverview>('/admin/pricing', { signal });
+}
+
+export function createPricingRule(payload: CreatePricingRulePayload): Promise<DynamicPricingRule> {
+  return apiRequest<DynamicPricingRule>('/admin/pricing', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function patchPricingRule(
+  id: string,
+  payload: PatchPricingRulePayload,
+): Promise<DynamicPricingRule> {
+  return apiRequest<DynamicPricingRule>(`/admin/pricing/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function deletePricingRule(id: string): Promise<{ id: string; deleted: boolean }> {
+  return apiRequest<{ id: string; deleted: boolean }>(`/admin/pricing/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 // Host CLI Bridge (always proxied through ai-gateway /admin/cli-bridge/*)

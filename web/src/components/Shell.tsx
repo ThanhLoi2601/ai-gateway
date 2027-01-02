@@ -58,7 +58,7 @@ function SidebarContent({ currentRoute, onNavigate, onLogout, authMode }: Sideba
             AI Gateway
           </div>
           <div className="truncate text-[11px] leading-tight text-[#6b7280]">
-            Control plane v1.4
+            Control plane v1.5
           </div>
         </div>
       </div>

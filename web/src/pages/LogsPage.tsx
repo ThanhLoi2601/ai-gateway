@@ -2,6 +2,8 @@ import { AlertCircle, ChevronLeft, ChevronRight, RefreshCw, ScrollText, X } from
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Badge } from '../components/Badge';
 import { EmptyState } from '../components/EmptyState';
+import { LogDetailDrawer } from '../components/logs/LogDetailDrawer';
+import { LogRetentionBar } from '../components/logs/LogRetentionBar';
 import { ApiError, getUsageLogs, listProviders, listVirtualKeys } from '../lib/api';
 import {
   formatCompactNumber,
@@ -37,6 +39,7 @@ export function LogsPage() {
   const [providers, setProviders] = useState<ProviderItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
 
@@ -137,8 +140,11 @@ export function LogsPage() {
         </button>
       </div>
 
+      {/* Log Retention Bar */}
+      <LogRetentionBar onPruned={() => void loadLogs()} />
+
       {/* Filters */}
-      <div className="mt-5 flex flex-wrap items-center gap-2 rounded-xl border border-[#e2e6ee] bg-white p-3">
+      <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-[#e2e6ee] bg-white p-3">
         <select
           aria-label="Time range"
           value={range}
@@ -284,8 +290,22 @@ export function LogsPage() {
                   {items.map((log) => {
                     const isOk = log.statusCode >= 200 && log.statusCode < 400;
                     const cacheTotal = log.cacheReadTokens + log.cacheWriteTokens;
+                    const isSelected = selectedLogId === log.id;
                     return (
-                      <tr key={log.id} className="hover:bg-[#f7f8fa]">
+                      <tr
+                        key={log.id}
+                        tabIndex={0}
+                        onClick={() => setSelectedLogId(log.id)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            setSelectedLogId(log.id);
+                          }
+                        }}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected ? 'bg-[#eff6ff]' : 'hover:bg-[#f7f8fa]'
+                        }`}
+                      >
                         <td className="tabular-nums-strict whitespace-nowrap px-4 py-3 text-xs text-[#4b5563]">
                           <div>{formatDateTime(log.createdAt)}</div>
                           <div className="font-mono-code text-[11px] text-[#6b7280]">
@@ -403,6 +423,8 @@ export function LogsPage() {
           </div>
         )}
       </div>
+
+      <LogDetailDrawer logId={selectedLogId} onClose={() => setSelectedLogId(null)} />
     </div>
   );
 }

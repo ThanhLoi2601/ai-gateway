@@ -58,24 +58,44 @@ export interface UsageSummaryReport {
   byVirtualKey: UsageByVirtualKeySummary[];
 }
 
+export interface VirtualKeyUsageSnapshot {
+  spentTodayUsd: number;
+  spentMonthUsd: number;
+  currentRpm: number;
+}
+
 export interface VirtualKeySummary {
   id: string;
   name: string;
   keyPrefix: string;
   allowedModels: string[] | null;
+  rpmLimit: number | null;
+  maxUsdPerDay: number | null;
+  maxUsdPerMonth: number | null;
   rateLimitRpm: number | null;
   monthlyBudgetUsd: number | null;
   isActive: boolean;
   createdAt: number;
   revokedAt: number | null;
   lastUsedAt: number | null;
+  usage: VirtualKeyUsageSnapshot;
 }
 
 export interface CreateVirtualKeyPayload {
   name: string;
   allowedModels?: string[] | null;
-  rateLimitRpm?: number | null;
-  monthlyBudgetUsd?: number | null;
+  rpmLimit?: number | null;
+  maxUsdPerDay?: number | null;
+  maxUsdPerMonth?: number | null;
+}
+
+export interface PatchVirtualKeyPayload {
+  name?: string;
+  allowedModels?: string[] | null;
+  rpmLimit?: number | null;
+  maxUsdPerDay?: number | null;
+  maxUsdPerMonth?: number | null;
+  isActive?: boolean;
 }
 
 export interface CreatedVirtualKey {
@@ -84,6 +104,9 @@ export interface CreatedVirtualKey {
   keyPrefix: string;
   apiKey: string;
   allowedModels: string[] | null;
+  rpmLimit: number | null;
+  maxUsdPerDay: number | null;
+  maxUsdPerMonth: number | null;
   rateLimitRpm: number | null;
   monthlyBudgetUsd: number | null;
   createdAt: number;
@@ -238,6 +261,115 @@ export interface UsageLogsPage {
   total: number;
   page: number;
   pageSize: number;
+}
+
+// Request Trace & Log Retention (v1.5)
+export type TraceEndpoint =
+  | '/v1/chat/completions'
+  | '/v1/responses'
+  | '/v1/messages'
+  | '/v1/messages/count_tokens'
+  | '/admin/playground/chat';
+
+export type TraceProtocolMode = 'native_passthrough' | 'canonical_translation';
+
+export type TraceAttemptOutcome =
+  | 'success'
+  | 'rotated_key'
+  | 'fallback_next'
+  | 'failed'
+  | 'aborted';
+
+export type TraceRejectionReason =
+  | 'rate_limit_exceeded'
+  | 'budget_exceeded_daily'
+  | 'budget_exceeded_monthly';
+
+export interface RequestTraceAttempt {
+  attemptIndex: number;
+  provider: string;
+  model: string;
+  credentialLabel: string | null;
+  statusCode: number | null;
+  latencyMs: number;
+  ttftMs: number | null;
+  errorCode: string | null;
+  outcome: TraceAttemptOutcome;
+}
+
+export interface RequestTrace {
+  endpoint: TraceEndpoint;
+  protocolMode?: TraceProtocolMode;
+  requestedAlias?: string;
+  attempts: RequestTraceAttempt[];
+  toolNames?: string[];
+  clientAborted?: boolean;
+  rejectionReason?: TraceRejectionReason;
+}
+
+export interface UsageLogDetail extends UsageLogItem {
+  trace: RequestTrace | null;
+}
+
+export type RetentionConfigSource = 'db' | 'env' | 'yaml' | 'default';
+
+export interface LogRetentionStatus {
+  retentionDays: number;
+  source: RetentionConfigSource;
+  lastPrunedAt: number | null;
+  lastDeletedCount: number | null;
+}
+
+export interface PruneLogsPayload {
+  retentionDays?: number;
+  dryRun?: boolean;
+}
+
+export interface PruneLogsResult {
+  deletedCount: number;
+  cutoffIso: string | null;
+  durationMs: number;
+  dryRun: boolean;
+}
+
+// Dynamic Pricing (v1.5)
+export type PricingSource = 'db' | 'builtin' | 'override';
+
+export interface DynamicPricingRule {
+  id: string | null;
+  providerPattern: string;
+  modelPattern: string;
+  inputPer1m: number;
+  outputPer1m: number;
+  cacheReadPer1m: number;
+  cacheWritePer1m: number;
+  isActive: boolean;
+  source: PricingSource;
+  updatedAt: number | null;
+}
+
+export interface PricingOverview {
+  custom: DynamicPricingRule[];
+  builtin: DynamicPricingRule[];
+  effective: DynamicPricingRule[];
+}
+
+export interface CreatePricingRulePayload {
+  providerPattern: string;
+  modelPattern: string;
+  inputPer1m: number;
+  outputPer1m: number;
+  cacheReadPer1m?: number;
+  cacheWritePer1m?: number;
+  isActive?: boolean;
+}
+
+export interface PatchPricingRulePayload {
+  inputPer1m?: number;
+  outputPer1m?: number;
+  cacheReadPer1m?: number;
+  cacheWritePer1m?: number;
+  isActive?: boolean;
 }
 
 export interface PlaygroundMessage {

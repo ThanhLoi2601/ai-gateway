@@ -1,79 +1,152 @@
-import { AlertCircle, KeyRound, Plus, ShieldAlert, Trash2 } from 'lucide-react';
+import { AlertCircle, KeyRound, Pencil, Plug, Plus, Trash2 } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import { Badge } from '../components/Badge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { CopySecretBox } from '../components/CopySecretBox';
 import { EmptyState } from '../components/EmptyState';
 import { Modal } from '../components/Modal';
+import { ClientConfigModal } from '../components/virtual-keys/ClientConfigModal';
 import {
   ApiError,
   createVirtualKey,
   listAliases,
   listProviders,
   listVirtualKeys,
+  patchVirtualKey,
   revokeVirtualKey,
 } from '../lib/api';
 import { formatDateTime, formatRelativeTime, formatUsd } from '../lib/format';
 import type { AliasItem, CreatedVirtualKey, ProviderItem, VirtualKeySummary } from '../lib/types';
 
-type SnippetTab = 'claude-code' | 'openai-sdk' | 'opencode';
-
 const PLAYGROUND_ID = '__admin_playground__';
 
-function buildClaudeCodeSnippet(origin: string, apiKey: string, model: string): string {
-  return [
-    `export ANTHROPIC_BASE_URL="${origin}"`,
-    `export ANTHROPIC_API_KEY="${apiKey}"`,
-    `export ANTHROPIC_MODEL="${model}"`,
-    '',
-    '# Windows PowerShell',
-    `$env:ANTHROPIC_BASE_URL = "${origin}"`,
-    `$env:ANTHROPIC_API_KEY = "${apiKey}"`,
-    `$env:ANTHROPIC_MODEL = "${model}"`,
-  ].join('\n');
+interface BudgetMeterProps {
+  label: string;
+  spentUsd: number;
+  limitUsd: number | null;
 }
 
-function buildOpenAiSnippet(origin: string, apiKey: string, model: string): string {
-  return [
-    '# Cursor / OpenAI-compatible clients',
-    `Base URL: ${origin}/v1`,
-    `API Key:  ${apiKey}`,
-    `Model:    ${model}`,
-    '',
-    '// Node.js (OpenAI SDK)',
-    "import OpenAI from 'openai';",
-    'const client = new OpenAI({',
-    `  baseURL: '${origin}/v1',`,
-    `  apiKey: '${apiKey}',`,
-    '});',
-    'const res = await client.chat.completions.create({',
-    `  model: '${model}',`,
-    "  messages: [{ role: 'user', content: 'Hello' }],",
-    '});',
-  ].join('\n');
-}
+function BudgetMeter({ label, spentUsd, limitUsd }: BudgetMeterProps) {
+  if (limitUsd === null) {
+    return (
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="text-[#6b7280]">{label}</span>
+        <span className="tabular-nums-strict flex items-center gap-1.5 text-[#4b5563]">
+          <span>{formatUsd(spentUsd)}</span>
+          <span className="rounded bg-[#eff1f5] px-1.5 py-0.5 text-[10px] font-medium text-[#4b5563]">
+            Unlimited
+          </span>
+        </span>
+      </div>
+    );
+  }
 
-function buildOpenCodeSnippet(origin: string, apiKey: string, model: string): string {
-  return JSON.stringify(
-    {
-      $schema: 'https://opencode.ai/config.json',
-      provider: {
-        'ai-gateway': {
-          npm: '@ai-sdk/openai-compatible',
-          name: 'Unified AI Gateway',
-          options: {
-            baseURL: `${origin}/v1`,
-            apiKey,
-          },
-          models: {
-            [model]: { name: `Gateway ${model}` },
-          },
-        },
-      },
-    },
-    null,
-    2,
+  const ratio = limitUsd > 0 ? spentUsd / limitUsd : 1;
+  const pct = Math.min(100, Math.max(0, ratio * 100));
+  const barColor = pct >= 95 ? 'bg-[#ef4444]' : pct >= 75 ? 'bg-[#f59e0b]' : 'bg-[#10b981]';
+  const textColor = pct >= 95 ? 'text-[#b91c1c]' : pct >= 75 ? 'text-[#b45309]' : 'text-[#047857]';
+
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="text-[#6b7280]">{label}</span>
+        <span className={`tabular-nums-strict font-medium ${textColor}`}>
+          {formatUsd(spentUsd)} / {formatUsd(limitUsd)}
+        </span>
+      </div>
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#eff1f5]">
+        <div
+          className={`h-full rounded-full transition-all ${barColor}`}
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+    </div>
   );
+}
+
+interface LimitToggleFieldProps {
+  id: string;
+  label: string;
+  hint: string;
+  unlimited: boolean;
+  value: string;
+  min: number;
+  step: string;
+  unit: string;
+  placeholder: string;
+  onToggleUnlimited: (unlimited: boolean) => void;
+  onChangeValue: (value: string) => void;
+}
+
+function LimitToggleField({
+  id,
+  label,
+  hint,
+  unlimited,
+  value,
+  min,
+  step,
+  unit,
+  placeholder,
+  onToggleUnlimited,
+  onChangeValue,
+}: LimitToggleFieldProps) {
+  return (
+    <div className="rounded-lg border border-[#e2e6ee] bg-[#f7f8fa] p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <label htmlFor={id} className="block text-sm font-medium text-[#111827]">
+            {label}
+          </label>
+          <p className="text-xs text-[#6b7280]">{hint}</p>
+        </div>
+
+        <div className="inline-flex rounded-lg border border-[#e2e6ee] bg-[#eff1f5] p-0.5">
+          <button
+            type="button"
+            onClick={() => onToggleUnlimited(true)}
+            className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+              unlimited ? 'bg-white text-[#111827] shadow-xs' : 'text-[#4b5563]'
+            }`}
+          >
+            Unlimited
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleUnlimited(false)}
+            className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+              !unlimited ? 'bg-white text-[#111827] shadow-xs' : 'text-[#4b5563]'
+            }`}
+          >
+            Custom limit
+          </button>
+        </div>
+      </div>
+
+      {!unlimited ? (
+        <div className="mt-2.5 flex items-center gap-2">
+          <input
+            id={id}
+            type="number"
+            min={min}
+            step={step}
+            required
+            value={value}
+            onChange={(event) => onChangeValue(event.target.value)}
+            placeholder={placeholder}
+            className="tabular-nums-strict w-full rounded-lg border border-[#cbd2df] bg-white px-3 py-1.5 text-sm text-[#111827]"
+          />
+          <span className="shrink-0 text-xs font-medium text-[#4b5563]">{unit}</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+interface ConnectModalState {
+  keyName: string;
+  initialApiKey: string | null;
+  oneTimeReveal: boolean;
+  allowedModels: string[] | null;
 }
 
 export function VirtualKeysPage() {
@@ -83,20 +156,27 @@ export function VirtualKeysPage() {
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // Create modal state
-  const [createOpen, setCreateOpen] = useState(false);
+  // Create / Edit modal state
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingKey, setEditingKey] = useState<VirtualKeySummary | null>(null);
   const [name, setName] = useState('');
   const [restrictModels, setRestrictModels] = useState(false);
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
   const [customModel, setCustomModel] = useState('');
-  const [rateLimitRpm, setRateLimitRpm] = useState('');
-  const [monthlyBudgetUsd, setMonthlyBudgetUsd] = useState('');
-  const [createError, setCreateError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
 
-  // One-time secret reveal state
-  const [revealedKey, setRevealedKey] = useState<CreatedVirtualKey | null>(null);
-  const [snippetTab, setSnippetTab] = useState<SnippetTab>('claude-code');
+  // Unlimited vs custom limit toggles
+  const [rpmUnlimited, setRpmUnlimited] = useState(true);
+  const [rpmValueInput, setRpmValueInput] = useState('');
+  const [dailyUnlimited, setDailyUnlimited] = useState(true);
+  const [dailyValueInput, setDailyValueInput] = useState('');
+  const [monthlyUnlimited, setMonthlyUnlimited] = useState(true);
+  const [monthlyValueInput, setMonthlyValueInput] = useState('');
+
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // 1-Click Connect / One-time reveal modal state
+  const [connectState, setConnectState] = useState<ConnectModalState | null>(null);
 
   // Revoke confirm state
   const [revokeTarget, setRevokeTarget] = useState<VirtualKeySummary | null>(null);
@@ -154,22 +234,40 @@ export function VirtualKeysPage() {
     return Array.from(options).sort();
   }, [aliases, providers]);
 
-  const sampleModel = useMemo(() => {
-    if (revealedKey?.allowedModels && revealedKey.allowedModels.length > 0) {
-      return revealedKey.allowedModels[0] ?? 'smart';
-    }
-    const firstAlias = aliases.find((item) => item.isActive);
-    return firstAlias?.alias ?? 'smart';
-  }, [revealedKey, aliases]);
-
-  const resetCreateForm = () => {
+  const openCreateModal = () => {
+    setEditingKey(null);
     setName('');
     setRestrictModels(false);
     setSelectedModels([]);
     setCustomModel('');
-    setRateLimitRpm('');
-    setMonthlyBudgetUsd('');
-    setCreateError(null);
+    setRpmUnlimited(true);
+    setRpmValueInput('');
+    setDailyUnlimited(true);
+    setDailyValueInput('');
+    setMonthlyUnlimited(true);
+    setMonthlyValueInput('');
+    setFormError(null);
+    setFormOpen(true);
+  };
+
+  const openEditModal = (key: VirtualKeySummary) => {
+    const effectiveRpm = key.rpmLimit ?? key.rateLimitRpm;
+    const effectiveDaily = key.maxUsdPerDay;
+    const effectiveMonthly = key.maxUsdPerMonth ?? key.monthlyBudgetUsd;
+
+    setEditingKey(key);
+    setName(key.name);
+    setRestrictModels(key.allowedModels !== null);
+    setSelectedModels(key.allowedModels ?? []);
+    setCustomModel('');
+    setRpmUnlimited(effectiveRpm === null);
+    setRpmValueInput(effectiveRpm !== null ? String(effectiveRpm) : '');
+    setDailyUnlimited(effectiveDaily === null);
+    setDailyValueInput(effectiveDaily !== null ? String(effectiveDaily) : '');
+    setMonthlyUnlimited(effectiveMonthly === null);
+    setMonthlyValueInput(effectiveMonthly !== null ? String(effectiveMonthly) : '');
+    setFormError(null);
+    setFormOpen(true);
   };
 
   const toggleModel = (model: string) => {
@@ -187,57 +285,107 @@ export function VirtualKeysPage() {
     setCustomModel('');
   };
 
-  const handleCreate = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmitForm = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setCreateError('Key name is required.');
+      setFormError('Key name is required.');
       return;
     }
 
-    let rpmValue: number | null = null;
-    if (rateLimitRpm.trim().length > 0) {
-      const parsed = Number.parseInt(rateLimitRpm.trim(), 10);
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        setCreateError('Rate limit (RPM) must be a positive integer.');
+    let rpmLimit: number | null = null;
+    if (!rpmUnlimited) {
+      const trimmed = rpmValueInput.trim();
+      if (trimmed.length > 0) {
+        const parsed = Number.parseInt(trimmed, 10);
+        if (!Number.isFinite(parsed) || parsed <= 0 || String(parsed) !== trimmed) {
+          setFormError('RPM limit must be a positive integer.');
+          return;
+        }
+        rpmLimit = parsed;
+      } else {
+        setFormError('Enter an RPM limit or switch back to Unlimited.');
         return;
       }
-      rpmValue = parsed;
     }
 
-    let budgetValue: number | null = null;
-    if (monthlyBudgetUsd.trim().length > 0) {
-      const parsed = Number(monthlyBudgetUsd.trim());
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        setCreateError('Monthly budget (USD) must be zero or a positive number.');
+    let maxUsdPerDay: number | null = null;
+    if (!dailyUnlimited) {
+      const trimmed = dailyValueInput.trim();
+      if (trimmed.length > 0) {
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          setFormError('Daily budget (USD) must be greater than 0.');
+          return;
+        }
+        maxUsdPerDay = parsed;
+      } else {
+        setFormError('Enter a daily budget or switch back to Unlimited.');
         return;
       }
-      budgetValue = parsed;
+    }
+
+    let maxUsdPerMonth: number | null = null;
+    if (!monthlyUnlimited) {
+      const trimmed = monthlyValueInput.trim();
+      if (trimmed.length > 0) {
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          setFormError('Monthly budget (USD) must be greater than 0.');
+          return;
+        }
+        maxUsdPerMonth = parsed;
+      } else {
+        setFormError('Enter a monthly budget or switch back to Unlimited.');
+        return;
+      }
     }
 
     if (restrictModels && selectedModels.length === 0) {
-      setCreateError('Select at least one allowed model, or switch to All models.');
+      setFormError('Select at least one allowed model, or switch to All models.');
       return;
     }
 
-    setCreating(true);
-    setCreateError(null);
+    setSaving(true);
+    setFormError(null);
     try {
-      const created = await createVirtualKey({
-        name: trimmedName,
-        allowedModels: restrictModels ? selectedModels : null,
-        rateLimitRpm: rpmValue,
-        monthlyBudgetUsd: budgetValue,
-      });
-      setCreateOpen(false);
-      resetCreateForm();
-      setRevealedKey(created);
-      setSnippetTab('claude-code');
-      await loadData();
+      if (editingKey) {
+        await patchVirtualKey(editingKey.id, {
+          name: trimmedName,
+          allowedModels: restrictModels ? selectedModels : null,
+          rpmLimit,
+          maxUsdPerDay,
+          maxUsdPerMonth,
+        });
+        setFormOpen(false);
+        await loadData();
+      } else {
+        const created: CreatedVirtualKey = await createVirtualKey({
+          name: trimmedName,
+          allowedModels: restrictModels ? selectedModels : null,
+          rpmLimit,
+          maxUsdPerDay,
+          maxUsdPerMonth,
+        });
+        setFormOpen(false);
+        setConnectState({
+          keyName: created.name,
+          initialApiKey: created.apiKey,
+          oneTimeReveal: true,
+          allowedModels: created.allowedModels,
+        });
+        await loadData();
+      }
     } catch (error) {
-      setCreateError(error instanceof ApiError ? error.message : 'Failed to create virtual key.');
+      setFormError(
+        error instanceof ApiError
+          ? error.message
+          : editingKey
+            ? 'Failed to update virtual key.'
+            : 'Failed to create virtual key.',
+      );
     } finally {
-      setCreating(false);
+      setSaving(false);
     }
   };
 
@@ -258,25 +406,20 @@ export function VirtualKeysPage() {
     }
   };
 
-  const origin = window.location.origin;
-
   return (
     <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-[#111827]">Virtual keys</h1>
           <p className="mt-1 text-sm text-[#4b5563]">
-            Issue scoped client keys (<code className="text-xs text-[#111827]">vkey_...</code>) for
-            Claude Code, Cursor, OpenCode, and SDKs. Only SHA-256 hashes are stored.
+            Issue scoped client keys (<code className="text-xs text-[#111827]">vkey_...</code>) with
+            RPM caps, UTC budgets, and 1-click client configs. Only SHA-256 hashes are stored.
           </p>
         </div>
 
         <button
           type="button"
-          onClick={() => {
-            resetCreateForm();
-            setCreateOpen(true);
-          }}
+          onClick={openCreateModal}
           className="inline-flex shrink-0 items-center gap-1.5 self-start whitespace-nowrap rounded-lg bg-[#1d4ed8] px-3.5 py-2 text-sm font-medium text-white hover:bg-[#1e40af] sm:self-auto"
         >
           <Plus className="h-4 w-4" />
@@ -303,14 +446,11 @@ export function VirtualKeysPage() {
           <EmptyState
             icon={KeyRound}
             title="No virtual keys yet"
-            description="Create a virtual key to connect Claude Code, Cursor, OpenCode, or an SDK without exposing upstream API keys."
+            description="Create a virtual key to connect OpenCode, Codex CLI, Claude Code, Cursor, or an SDK without exposing upstream API keys."
             action={
               <button
                 type="button"
-                onClick={() => {
-                  resetCreateForm();
-                  setCreateOpen(true);
-                }}
+                onClick={openCreateModal}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#1d4ed8] px-3.5 py-2 text-sm font-medium text-white hover:bg-[#1e40af]"
               >
                 <Plus className="h-4 w-4" />
@@ -320,125 +460,186 @@ export function VirtualKeysPage() {
           />
         ) : (
           <div className="overflow-x-auto rounded-xl border border-[#e2e6ee] bg-white">
-            <table className="w-full min-w-[760px] text-left text-sm">
+            <table className="w-full min-w-[940px] text-left text-sm">
               <thead>
                 <tr className="border-b border-[#e2e6ee] bg-[#f7f8fa] text-xs font-medium text-[#4b5563]">
-                  <th className="px-4 py-3">Name</th>
-                  <th className="px-4 py-3">Prefix</th>
+                  <th className="px-4 py-3">Key</th>
                   <th className="px-4 py-3">Allowed models</th>
-                  <th className="px-4 py-3">Limits</th>
+                  <th className="px-4 py-3">RPM</th>
+                  <th className="px-4 py-3 min-w-[230px]">Spend &amp; budget (UTC)</th>
                   <th className="px-4 py-3">Status</th>
                   <th className="px-4 py-3">Last used</th>
-                  <th className="px-4 py-3">Created</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#e2e6ee]">
-                {keys.map((key) => (
-                  <tr key={key.id} className="hover:bg-[#f7f8fa]">
-                    <td className="px-4 py-3 font-medium text-[#111827]">{key.name}</td>
-                    <td className="font-mono-code px-4 py-3 text-xs text-[#4b5563]">
-                      {key.keyPrefix}…
-                    </td>
-                    <td className="px-4 py-3 text-xs text-[#4b5563]">
-                      {key.allowedModels === null ? (
-                        <span>All models</span>
-                      ) : key.allowedModels.length === 0 ? (
-                        <span className="text-[#b91c1c]">None</span>
-                      ) : (
-                        <div className="flex flex-wrap gap-1">
-                          {key.allowedModels.slice(0, 3).map((model) => (
-                            <span
-                              key={model}
-                              className="font-mono-code rounded bg-[#eff1f5] px-1.5 py-0.5 text-[11px] text-[#111827]"
-                            >
-                              {model}
-                            </span>
-                          ))}
-                          {key.allowedModels.length > 3 ? (
-                            <span className="text-[11px] text-[#6b7280]">
-                              +{key.allowedModels.length - 3} more
-                            </span>
-                          ) : null}
+                {keys.map((key) => {
+                  const effectiveRpm = key.rpmLimit ?? key.rateLimitRpm;
+                  const effectiveDaily = key.maxUsdPerDay;
+                  const effectiveMonthly = key.maxUsdPerMonth ?? key.monthlyBudgetUsd;
+                  const usage = key.usage ?? {
+                    spentTodayUsd: 0,
+                    spentMonthUsd: 0,
+                    currentRpm: 0,
+                  };
+
+                  return (
+                    <tr key={key.id} className="hover:bg-[#f7f8fa]">
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-[#111827]">{key.name}</div>
+                        <div className="font-mono-code mt-0.5 text-xs text-[#6b7280]">
+                          {key.keyPrefix}…
                         </div>
-                      )}
-                    </td>
-                    <td className="tabular-nums-strict px-4 py-3 text-xs text-[#4b5563]">
-                      <div>
-                        {key.rateLimitRpm !== null ? `${key.rateLimitRpm} RPM` : 'No RPM cap'}
-                      </div>
-                      <div className="text-[#6b7280]">
-                        {key.monthlyBudgetUsd !== null
-                          ? `${formatUsd(key.monthlyBudgetUsd)} / mo`
-                          : 'No budget cap'}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3">
-                      {key.isActive ? (
-                        <Badge variant="success">Active</Badge>
-                      ) : (
-                        <Badge variant="neutral">Revoked</Badge>
-                      )}
-                    </td>
-                    <td
-                      className="px-4 py-3 text-xs text-[#4b5563]"
-                      title={formatDateTime(key.lastUsedAt)}
-                    >
-                      {formatRelativeTime(key.lastUsedAt)}
-                    </td>
-                    <td className="px-4 py-3 text-xs text-[#6b7280]">
-                      {formatDateTime(key.createdAt)}
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      {key.isActive ? (
-                        <button
-                          type="button"
-                          onClick={() => setRevokeTarget(key)}
-                          className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-white px-2.5 py-1 text-xs font-medium text-[#b91c1c] hover:bg-[#fef2f2]"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Revoke
-                        </button>
-                      ) : (
-                        <span className="text-xs text-[#6b7280]">Revoked</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-[#4b5563]">
+                        {key.allowedModels === null ? (
+                          <span>All models</span>
+                        ) : key.allowedModels.length === 0 ? (
+                          <span className="text-[#b91c1c]">None</span>
+                        ) : (
+                          <div className="flex flex-wrap gap-1">
+                            {key.allowedModels.slice(0, 3).map((model) => (
+                              <span
+                                key={model}
+                                className="font-mono-code rounded bg-[#eff1f5] px-1.5 py-0.5 text-[11px] text-[#111827]"
+                              >
+                                {model}
+                              </span>
+                            ))}
+                            {key.allowedModels.length > 3 ? (
+                              <span className="text-[11px] text-[#6b7280]">
+                                +{key.allowedModels.length - 3} more
+                              </span>
+                            ) : null}
+                          </div>
+                        )}
+                      </td>
+                      <td className="tabular-nums-strict px-4 py-3 text-xs">
+                        {effectiveRpm !== null ? (
+                          <div className="space-y-1">
+                            <Badge variant="info">{effectiveRpm}/min</Badge>
+                            {usage.currentRpm > 0 ? (
+                              <div className="text-[11px] text-[#6b7280]">
+                                Now: {usage.currentRpm}/min
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <Badge variant="neutral">Unlimited</Badge>
+                        )}
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="space-y-2">
+                          <BudgetMeter
+                            label="Today"
+                            spentUsd={usage.spentTodayUsd}
+                            limitUsd={effectiveDaily}
+                          />
+                          <BudgetMeter
+                            label="Month"
+                            spentUsd={usage.spentMonthUsd}
+                            limitUsd={effectiveMonthly}
+                          />
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        {key.isActive ? (
+                          <Badge variant="success">Active</Badge>
+                        ) : (
+                          <Badge variant="neutral">Revoked</Badge>
+                        )}
+                      </td>
+                      <td
+                        className="px-4 py-3 text-xs text-[#4b5563]"
+                        title={formatDateTime(key.lastUsedAt)}
+                      >
+                        <div>{formatRelativeTime(key.lastUsedAt)}</div>
+                        <div className="mt-0.5 text-[11px] text-[#6b7280]">
+                          Created {formatDateTime(key.createdAt)}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        {key.isActive ? (
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConnectState({
+                                  keyName: key.name,
+                                  initialApiKey: null,
+                                  oneTimeReveal: false,
+                                  allowedModels: key.allowedModels,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-[#bfdbfe] bg-[#eff6ff] px-2.5 py-1 text-xs font-medium text-[#1d4ed8] hover:bg-[#dbeafe]"
+                            >
+                              <Plug className="h-3.5 w-3.5" />
+                              Connect
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditModal(key)}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#cbd2df] bg-white px-2.5 py-1 text-xs font-medium text-[#111827] hover:bg-[#eff1f5]"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setRevokeTarget(key)}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#fecaca] bg-white px-2.5 py-1 text-xs font-medium text-[#b91c1c] hover:bg-[#fef2f2]"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Revoke
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-xs text-[#6b7280]">Revoked</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
       </div>
 
-      {/* Create Key Modal */}
+      {/* Create / Edit Key Modal */}
       <Modal
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
-        title="Create virtual key"
-        description="Configure access scope, rate limits, and monthly budget."
+        open={formOpen}
+        onClose={() => setFormOpen(false)}
+        title={editingKey ? `Edit virtual key: ${editingKey.name}` : 'Create virtual key'}
+        description="Configure access scope, RPM rate limit, and UTC daily/monthly budgets."
         size="md"
         footer={
           <>
             <button
               type="button"
-              onClick={() => setCreateOpen(false)}
+              onClick={() => setFormOpen(false)}
               className="rounded-lg border border-[#cbd2df] bg-white px-3.5 py-2 text-sm font-medium text-[#111827] hover:bg-[#eff1f5]"
             >
               Cancel
             </button>
             <button
               type="submit"
-              form="create-vkey-form"
-              disabled={creating}
+              form="vkey-form"
+              disabled={saving}
               className="rounded-lg bg-[#1d4ed8] px-3.5 py-2 text-sm font-medium text-white hover:bg-[#1e40af] disabled:opacity-50"
             >
-              {creating ? 'Creating...' : 'Create key'}
+              {saving
+                ? editingKey
+                  ? 'Saving...'
+                  : 'Creating...'
+                : editingKey
+                  ? 'Save changes'
+                  : 'Create key'}
             </button>
           </>
         }
       >
-        <form id="create-vkey-form" onSubmit={handleCreate} className="space-y-4">
+        <form id="vkey-form" onSubmit={handleSubmitForm} className="space-y-4">
           <div>
             <label htmlFor="vkey-name" className="mb-1.5 block text-sm font-medium text-[#111827]">
               Key name
@@ -547,145 +748,87 @@ export function VirtualKeysPage() {
             ) : null}
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label htmlFor="vkey-rpm" className="mb-1.5 block text-sm font-medium text-[#111827]">
-                Rate limit (RPM)
-              </label>
-              <input
-                id="vkey-rpm"
-                type="number"
-                min={1}
-                step={1}
-                value={rateLimitRpm}
-                onChange={(event) => setRateLimitRpm(event.target.value)}
-                placeholder="Unlimited"
-                className="tabular-nums-strict w-full rounded-lg border border-[#cbd2df] px-3 py-2 text-sm text-[#111827]"
-              />
-            </div>
+          <div className="space-y-3">
+            <LimitToggleField
+              id="vkey-rpm-limit"
+              label="Rate limit (RPM)"
+              hint="Requests per 60-second sliding window"
+              unlimited={rpmUnlimited}
+              value={rpmValueInput}
+              min={1}
+              step="1"
+              unit="req / min"
+              placeholder="e.g. 60"
+              onToggleUnlimited={(next) => {
+                setRpmUnlimited(next);
+                if (next) {
+                  setRpmValueInput('');
+                }
+              }}
+              onChangeValue={setRpmValueInput}
+            />
 
-            <div>
-              <label
-                htmlFor="vkey-budget"
-                className="mb-1.5 block text-sm font-medium text-[#111827]"
-              >
-                Monthly budget (USD)
-              </label>
-              <input
-                id="vkey-budget"
-                type="number"
-                min={0}
-                step="0.01"
-                value={monthlyBudgetUsd}
-                onChange={(event) => setMonthlyBudgetUsd(event.target.value)}
-                placeholder="Unlimited"
-                className="tabular-nums-strict w-full rounded-lg border border-[#cbd2df] px-3 py-2 text-sm text-[#111827]"
-              />
-            </div>
+            <LimitToggleField
+              id="vkey-daily-budget"
+              label="Daily budget (UTC)"
+              hint="Resets at 00:00 UTC each day"
+              unlimited={dailyUnlimited}
+              value={dailyValueInput}
+              min={0.01}
+              step="0.01"
+              unit="USD / day"
+              placeholder="e.g. 5.00"
+              onToggleUnlimited={(next) => {
+                setDailyUnlimited(next);
+                if (next) {
+                  setDailyValueInput('');
+                }
+              }}
+              onChangeValue={setDailyValueInput}
+            />
+
+            <LimitToggleField
+              id="vkey-monthly-budget"
+              label="Monthly budget (UTC)"
+              hint="Resets on the 1st of each UTC month"
+              unlimited={monthlyUnlimited}
+              value={monthlyValueInput}
+              min={0.01}
+              step="0.01"
+              unit="USD / month"
+              placeholder="e.g. 50.00"
+              onToggleUnlimited={(next) => {
+                setMonthlyUnlimited(next);
+                if (next) {
+                  setMonthlyValueInput('');
+                }
+              }}
+              onChangeValue={setMonthlyValueInput}
+            />
           </div>
 
-          {createError ? (
+          {formError ? (
             <div
               role="alert"
               className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-xs text-[#b91c1c]"
             >
-              {createError}
+              {formError}
             </div>
           ) : null}
         </form>
       </Modal>
 
-      {/* One-time secret reveal modal */}
-      <Modal
-        open={revealedKey !== null}
-        onClose={() => setRevealedKey(null)}
-        title={`Virtual key created: ${revealedKey?.name ?? ''}`}
-        description="Copy this key now. For security, it will never be displayed again."
-        size="lg"
-        footer={
-          <button
-            type="button"
-            onClick={() => setRevealedKey(null)}
-            className="rounded-lg bg-[#1d4ed8] px-4 py-2 text-sm font-medium text-white hover:bg-[#1e40af]"
-          >
-            Done
-          </button>
-        }
-      >
-        {revealedKey ? (
-          <div className="space-y-5">
-            <div className="flex items-start gap-2.5 rounded-lg border border-[#fde68a] bg-[#fffbeb] px-3.5 py-2.5 text-xs text-[#b45309]">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>
-                This plaintext key is shown once only. The server stores only its SHA-256 hash.
-              </span>
-            </div>
-
-            <CopySecretBox label="Virtual API key" value={revealedKey.apiKey} />
-
-            <div>
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-[#4b5563]">Quick client setup</span>
-                <div className="inline-flex rounded-lg border border-[#e2e6ee] bg-[#eff1f5] p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setSnippetTab('claude-code')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                      snippetTab === 'claude-code'
-                        ? 'bg-white text-[#111827] shadow-xs'
-                        : 'text-[#4b5563]'
-                    }`}
-                  >
-                    Claude Code
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSnippetTab('openai-sdk')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                      snippetTab === 'openai-sdk'
-                        ? 'bg-white text-[#111827] shadow-xs'
-                        : 'text-[#4b5563]'
-                    }`}
-                  >
-                    OpenAI SDK / Cursor
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSnippetTab('opencode')}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                      snippetTab === 'opencode'
-                        ? 'bg-white text-[#111827] shadow-xs'
-                        : 'text-[#4b5563]'
-                    }`}
-                  >
-                    OpenCode
-                  </button>
-                </div>
-              </div>
-
-              {snippetTab === 'claude-code' ? (
-                <CopySecretBox
-                  label="ANTHROPIC_BASE_URL (no /v1 suffix)"
-                  multiline
-                  value={buildClaudeCodeSnippet(origin, revealedKey.apiKey, sampleModel)}
-                />
-              ) : snippetTab === 'openai-sdk' ? (
-                <CopySecretBox
-                  label="OpenAI-compatible endpoint (/v1)"
-                  multiline
-                  value={buildOpenAiSnippet(origin, revealedKey.apiKey, sampleModel)}
-                />
-              ) : (
-                <CopySecretBox
-                  label="opencode.json"
-                  multiline
-                  value={buildOpenCodeSnippet(origin, revealedKey.apiKey, sampleModel)}
-                />
-              )}
-            </div>
-          </div>
-        ) : null}
-      </Modal>
+      {/* 1-Click Client Config Generator & One-time Key Reveal Modal */}
+      <ClientConfigModal
+        open={connectState !== null}
+        onClose={() => setConnectState(null)}
+        keyName={connectState?.keyName ?? ''}
+        initialApiKey={connectState?.initialApiKey ?? null}
+        oneTimeReveal={connectState?.oneTimeReveal ?? false}
+        allowedModels={connectState?.allowedModels ?? null}
+        aliases={aliases}
+        providers={providers}
+      />
 
       {/* Revoke confirm dialog */}
       <ConfirmDialog

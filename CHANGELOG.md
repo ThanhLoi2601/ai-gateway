@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1] - 2027-01-02
+
+### Added
+- **Branding, Light/Dark Diagrams & Live Demo Showcase:** Added the new App Icon, Hero Banner, 4 Light/Dark SVG architecture & routing diagrams, 7 refreshed Web UI demo screenshots, and a 0.60 MB animated Web UI Demo GIF in `README.md`.
+- **Open-Source Community & Governance Files:** Added MIT `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, GitHub Issue templates (`.github/ISSUE_TEMPLATE/`), and `.github/PULL_REQUEST_TEMPLATE.md`.
+
+### Fixed
+- **Host CLI Bridge `codex` Tool Calling & Native-Tool Repair (`packages/cli-bridge`):** Preserved multi-item `codex` output, hardened native-tool suppression flags, added automatic native-tool suppression repair, and bounded `heldAutoEvents` buffering during streaming.
+
 ## [1.4.0] - 2027-01-01
 
 ### Added
@@ -79,7 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Virtual Keys (SHA-256 hashed, scoped allowed models, RPM limits, monthly USD budgets), `KeyPool` round-robin & circuit breaker cooldowns, strict pre-first-byte retry/fallback, and end-to-end `AbortSignal` cancellation.
   - Asynchronous batched `UsageQueue` with graceful `SIGTERM`/`SIGINT` flush, AES-256-GCM encryption helpers, log redaction, Admin CLI (`pnpm cli`), and multi-stage Docker Compose deployment.
 
-[Unreleased]: https://github.com/ThanhLoi2601/ai-gateway/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/ThanhLoi2601/ai-gateway/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.4.1
 [1.4.0]: https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.4.0
 [1.3.0]: https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.3.0
 [1.2.0]: https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.2.0

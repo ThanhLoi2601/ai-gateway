@@ -98,15 +98,15 @@ afterEach(() => {
 });
 
 describe('scripts/release-check.mjs', () => {
-  it('passes against the actual repository state and extracts v1.4.0 notes cleanly', () => {
-    const res = runScript(['--tag', 'v1.4.0']);
+  it('passes against the actual repository state and extracts v1.4.1 notes cleanly', () => {
+    const res = runScript(['--tag', 'v1.4.1']);
     expect(res.status, res.stderr).toBe(0);
-    expect(res.stdout).toContain('Release check PASSED (v1.4.0, 2027-01-01)');
+    expect(res.stdout).toContain('Release check PASSED (v1.4.1, 2027-01-02)');
 
-    const notesRes = runScript(['--tag', 'v1.4.0', '--extract-notes']);
+    const notesRes = runScript(['--tag', 'v1.4.1', '--extract-notes']);
     expect(notesRes.status, notesRes.stderr).toBe(0);
-    expect(notesRes.stdout).toContain('tool_calls');
-    expect(notesRes.stdout).not.toContain('## [1.3.0]');
+    expect(notesRes.stdout).toContain('LICENSE');
+    expect(notesRes.stdout).not.toContain('## [1.4.0]');
     expect(notesRes.stdout).not.toContain('## [Unreleased]');
   });
 

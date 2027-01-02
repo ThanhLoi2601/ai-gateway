@@ -5,12 +5,12 @@
 <br />
 <br />
 
-[![Release v1.4.0](https://img.shields.io/badge/release-v1.4.0-0ea5e9?style=flat-square)](https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.4.0)
+[![Release v1.4.1](https://img.shields.io/badge/release-v1.4.1-0ea5e9?style=flat-square)](https://github.com/ThanhLoi2601/ai-gateway/releases/tag/v1.4.1)
 [![CI](https://github.com/ThanhLoi2601/ai-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/ThanhLoi2601/ai-gateway/actions/workflows/ci.yml)
 [![Node.js 22+](https://img.shields.io/badge/node-%3E%3D22%20LTS-339933?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL-003B57?style=flat-square&logo=sqlite&logoColor=white)](https://www.sqlite.org/wal.html)
-[![Self-Hosted](https://img.shields.io/badge/license-Self--Hosted-6366f1?style=flat-square)](#documentation-hub)
+[![License: MIT](https://img.shields.io/badge/license-MIT-6366f1?style=flat-square)](LICENSE)
 
 <p>
   <a href="#which-path-do-i-need"><strong>Quick Start</strong></a> ·

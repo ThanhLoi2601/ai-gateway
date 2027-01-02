@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/ThanhLoi2601/ai-gateway/security/advisories/new
+    about: Report security vulnerabilities privately via GitHub Security Advisories instead of opening a public issue.
+  - name: Visual User Guide & Documentation
+    url: https://github.com/ThanhLoi2601/ai-gateway/blob/main/docs/user-guide.md
+    about: Step-by-step setup, client guides, and troubleshooting documentation.

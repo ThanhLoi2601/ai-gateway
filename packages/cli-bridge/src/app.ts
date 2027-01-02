@@ -72,6 +72,8 @@ type OutboundToolStreamEvent =
 
 const REQUIRED_REASONING_BUFFER_MAX_BYTES = 16384;
 const AUTO_PREAMBLE_BUFFER_MAX_BYTES = 1024;
+const HELD_AUTO_SUPPRESSED_MAX_BYTES = 65536;
+const HELD_AUTO_SUPPRESSED_MAX_EVENTS = 200;
 
 function openAIError(message: string, type: string, code: string, param: string | null = null) {
   return {
@@ -657,10 +659,11 @@ export function createBridgeApp(options: BridgeAppOptions): Hono<{ Bindings: Nod
         }
         if (holdingAutoPreamble) {
           const nextBytes = heldAutoBytes + Buffer.byteLength(event.text, 'utf8');
-          if (
-            nextBytes <= AUTO_PREAMBLE_BUFFER_MAX_BYTES ||
-            ndjsonParser.getState().nativeToolAttemptSuppressed
-          ) {
+          const nextEvents = heldAutoEvents.length + 1;
+          const maxBytes = ndjsonParser.getState().nativeToolAttemptSuppressed
+            ? HELD_AUTO_SUPPRESSED_MAX_BYTES
+            : AUTO_PREAMBLE_BUFFER_MAX_BYTES;
+          if (nextBytes <= maxBytes && nextEvents <= HELD_AUTO_SUPPRESSED_MAX_EVENTS) {
             heldAutoEvents.push(event);
             heldAutoBytes = nextBytes;
             return;

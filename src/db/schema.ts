@@ -8,6 +8,9 @@ export const virtualKeys = sqliteTable('virtual_keys', {
   allowedModelsJson: text('allowed_models_json'),
   rateLimitRpm: integer('rate_limit_rpm'),
   monthlyBudgetUsd: real('monthly_budget_usd'),
+  rpmLimit: integer('rpm_limit'),
+  maxUsdPerDay: real('max_usd_per_day'),
+  maxUsdPerMonth: real('max_usd_per_month'),
   isActive: integer('is_active').notNull().default(1),
   createdAt: integer('created_at').notNull(),
   revokedAt: integer('revoked_at'),
@@ -54,21 +57,26 @@ export const providerCredentials = sqliteTable(
   ],
 );
 
+export const gatewaySettings = sqliteTable('gateway_settings', {
+  key: text('key').primaryKey(),
+  valueJson: text('value_json').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
 export const modelPricing = sqliteTable(
   'model_pricing',
   {
     id: text('id').primaryKey(),
-    providerType: text('provider_type').notNull(),
+    providerPattern: text('provider_pattern').notNull(),
     modelPattern: text('model_pattern').notNull(),
-    inputPer1mUsd: real('input_per_1m_usd').notNull(),
-    outputPer1mUsd: real('output_per_1m_usd').notNull(),
-    cacheReadPer1mUsd: real('cache_read_per_1m_usd').notNull().default(0),
-    cacheWritePer1mUsd: real('cache_write_per_1m_usd').notNull().default(0),
+    inputPer1m: real('input_per_1m').notNull(),
+    outputPer1m: real('output_per_1m').notNull(),
+    cacheReadPer1m: real('cache_read_per_1m').notNull().default(0),
+    cacheWritePer1m: real('cache_write_per_1m').notNull().default(0),
+    isActive: integer('is_active').notNull().default(1),
     updatedAt: integer('updated_at').notNull(),
   },
-  (table) => [
-    uniqueIndex('uq_model_pricing_type_pattern').on(table.providerType, table.modelPattern),
-  ],
+  (table) => [uniqueIndex('uq_pricing_pattern').on(table.providerPattern, table.modelPattern)],
 );
 
 export const usageLogs = sqliteTable(
@@ -95,6 +103,7 @@ export const usageLogs = sqliteTable(
     cacheWriteTokens: integer('cache_write_tokens').notNull().default(0),
     costUsd: real('cost_usd').notNull().default(0),
     source: text('source').notNull().default('api'),
+    traceJson: text('trace_json'),
     createdAt: integer('created_at').notNull(),
   },
   (table) => [
@@ -113,5 +122,7 @@ export type ModelAliasRow = typeof modelAliases.$inferSelect;
 export type NewModelAliasRow = typeof modelAliases.$inferInsert;
 export type ProviderCredentialRow = typeof providerCredentials.$inferSelect;
 export type NewProviderCredentialRow = typeof providerCredentials.$inferInsert;
+export type GatewaySettingRow = typeof gatewaySettings.$inferSelect;
 export type ModelPricingRow = typeof modelPricing.$inferSelect;
+export type NewModelPricingRow = typeof modelPricing.$inferInsert;
 export type UsageLogRow = typeof usageLogs.$inferSelect;

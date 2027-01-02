@@ -11,12 +11,15 @@ import {
   createDefaultUpstreamRegistry,
 } from './adapters/upstream/registry.js';
 import type { AppConfig } from './config/schema.js';
+import { BudgetGuard, getUtcMonthStartMs } from './core/budget-guard.js';
 import { GatewayError } from './core/errors.js';
 import { GatewayExecutor } from './core/executor.js';
 import type { KeyPool } from './core/key-pool.js';
 import { PricingService } from './core/pricing.js';
+import { SlidingWindowRateLimiter } from './core/rate-limiter.js';
 import { GatewayRuntime } from './core/runtime.js';
 import type { AppDatabase } from './db/client.js';
+import { LogRetentionService } from './db/retention.js';
 import { UsageQueue } from './db/usage-queue.js';
 import type { GatewayVariables } from './middleware/virtual-key-auth.js';
 import { createAdminCliBridgeRoutes } from './routes/admin-cli-bridge.js';
@@ -50,6 +53,9 @@ export interface CreateAppOptions {
   registry?: UpstreamAdapterRegistry;
   fetchImpl?: typeof fetch;
   rateLimiter?: LoginRateLimiter;
+  vkeyRateLimiter?: SlidingWindowRateLimiter;
+  budgetGuard?: BudgetGuard;
+  logRetention?: LogRetentionService;
   credentialTestTimeoutMs?: number;
   webDistDir?: string;
   now?: () => number;
@@ -76,6 +82,29 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       db: options.db,
       sqlite: options.sqlite,
       logger,
+    });
+  const now = options.now ?? (() => Date.now());
+  const vkeyRateLimiter =
+    options.vkeyRateLimiter ?? new SlidingWindowRateLimiter({ now, enableCleanupTimer: true });
+  const budgetGuard = options.budgetGuard ?? new BudgetGuard({ db: options.db, usageQueue, now });
+  budgetGuard.attachUsageQueue(usageQueue);
+  usageQueue.addEnqueueListener((event) => {
+    budgetGuard.recordSpend(event.virtualKeyId, event.costUsd, event.createdAt);
+  });
+  const logRetention =
+    options.logRetention ??
+    new LogRetentionService({
+      db: options.db,
+      sqlite: options.sqlite,
+      envRetentionDays: options.config.env.LOG_RETENTION_DAYS,
+      yamlRetentionDays: options.config.gateway.logs?.retentionDays,
+      logger,
+      now,
+      onPruned: (cutoffMs) => {
+        if (cutoffMs >= getUtcMonthStartMs(now())) {
+          budgetGuard.invalidateAll();
+        }
+      },
     });
   const registry = options.registry ?? createDefaultUpstreamRegistry();
   const executor = new GatewayExecutor({
@@ -126,7 +155,9 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       runtime,
       executor,
       usageQueue,
-      now: options.now,
+      vkeyRateLimiter,
+      budgetGuard,
+      now,
     }),
   );
 
@@ -150,7 +181,10 @@ export function createApp(options: CreateAppOptions): Hono<{ Variables: GatewayV
       cookieSecure: options.config.env.COOKIE_SECURE ?? false,
       trustProxy: options.config.env.TRUST_PROXY ?? false,
       rateLimiter: options.rateLimiter,
-      now: options.now,
+      vkeyRateLimiter,
+      budgetGuard,
+      logRetention,
+      now,
       runtime,
       executor,
       fetchImpl: options.fetchImpl,

@@ -56,6 +56,7 @@ describe('SQLite WAL and migrations', () => {
     expect(tableNames).toContain('provider_credentials');
     expect(tableNames).toContain('model_pricing');
     expect(tableNames).toContain('usage_logs');
+    expect(tableNames).toContain('gateway_settings');
 
     const indexRows = sqlite
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_logs'")
@@ -81,7 +82,7 @@ describe('SQLite WAL and migrations', () => {
         )
         .all() as Array<{ name: string }>
     ).map((row) => row.name);
-    expect(pricingIndexes).toContain('uq_model_pricing_type_pattern');
+    expect(pricingIndexes).toContain('uq_pricing_pattern');
   });
 
   it('enforces UNIQUE(key_hash), UNIQUE(provider_id, label), UNIQUE(provider_type, model_pattern), and FOREIGN KEY(virtual_key_id)', () => {
@@ -162,12 +163,13 @@ describe('SQLite WAL and migrations', () => {
     db.insert(modelPricing)
       .values({
         id: 'mp-1',
-        providerType: 'openai',
+        providerPattern: 'openai',
         modelPattern: 'gpt-4.1',
-        inputPer1mUsd: 2,
-        outputPer1mUsd: 8,
-        cacheReadPer1mUsd: 0.5,
-        cacheWritePer1mUsd: 0,
+        inputPer1m: 2,
+        outputPer1m: 8,
+        cacheReadPer1m: 0.5,
+        cacheWritePer1m: 0,
+        isActive: 1,
         updatedAt: now,
       })
       .run();
@@ -177,12 +179,13 @@ describe('SQLite WAL and migrations', () => {
         .insert(modelPricing)
         .values({
           id: 'mp-2',
-          providerType: 'openai',
+          providerPattern: 'openai',
           modelPattern: 'gpt-4.1',
-          inputPer1mUsd: 3,
-          outputPer1mUsd: 9,
-          cacheReadPer1mUsd: 0.5,
-          cacheWritePer1mUsd: 0,
+          inputPer1m: 3,
+          outputPer1m: 9,
+          cacheReadPer1m: 0.5,
+          cacheWritePer1m: 0,
+          isActive: 1,
           updatedAt: now,
         })
         .run(),

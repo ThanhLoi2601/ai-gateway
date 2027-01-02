@@ -11,9 +11,11 @@ import {
   serializeOpenAIChatResponse,
 } from '../adapters/inbound/openai-chat.js';
 import { extractWhitelistedAnthropicHeaders } from '../core/anthropic-passthrough.js';
+import type { BudgetGuard } from '../core/budget-guard.js';
 import { GatewayError } from '../core/errors.js';
 import type { GatewayExecutor } from '../core/executor.js';
 import { validateOpenAIResponsesRequest } from '../core/openai-responses-passthrough.js';
+import type { SlidingWindowRateLimiter } from '../core/rate-limiter.js';
 import type { GatewayRouter } from '../core/router.js';
 import type { GatewayRuntime } from '../core/runtime.js';
 import type { AppDatabase } from '../db/client.js';
@@ -30,6 +32,8 @@ export interface V1RoutesOptions {
   router?: GatewayRouter;
   executor: GatewayExecutor;
   usageQueue?: UsageQueue;
+  vkeyRateLimiter?: SlidingWindowRateLimiter;
+  budgetGuard?: BudgetGuard;
   now?: () => number;
 }
 
@@ -41,6 +45,8 @@ export function createV1Routes(options: V1RoutesOptions): Hono<{ Variables: Gate
     createVirtualKeyAuthMiddleware(options.db, {
       errorFormat: 'auto',
       usageQueue: options.usageQueue,
+      rateLimiter: options.vkeyRateLimiter,
+      budgetGuard: options.budgetGuard,
       now: options.now,
     }),
   );

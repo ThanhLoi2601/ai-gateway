@@ -36,6 +36,13 @@ export const envSchema = z.object({
     return trimmed === '' ? undefined : trimmed;
   }, z.string().min(1).default('./config/gateway.yaml')),
   ADMIN_MASTER_KEY: z.string().trim().min(32, 'ADMIN_MASTER_KEY must be at least 32 characters'),
+  LOG_RETENTION_DAYS: z.preprocess((v) => {
+    if (typeof v !== 'string') {
+      return v;
+    }
+    const trimmed = v.trim();
+    return trimmed === '' ? undefined : trimmed;
+  }, z.coerce.number().int().min(0).max(3650).optional()),
   COOKIE_SECURE: z.preprocess(parseOptionalBooleanEnv, z.boolean().optional()),
   TRUST_PROXY: z.preprocess(parseOptionalBooleanEnv, z.boolean().optional()),
   CLI_BRIDGE_URL: z.preprocess(
@@ -166,10 +173,17 @@ export const resilienceConfigSchema = z
   })
   .default({});
 
+export const logsConfigSchema = z
+  .object({
+    retentionDays: z.number().int().min(0).max(3650).optional(),
+  })
+  .optional();
+
 export const gatewayConfigSchema = z
   .object({
     server: serverConfigSchema,
     resilience: resilienceConfigSchema,
+    logs: logsConfigSchema,
     providers: z.record(z.string().min(1), providerConfigSchema).default({}),
     aliases: z.record(z.string().min(1), aliasConfigSchema).default({}),
     allowDirectProviderPrefix: z.boolean().default(true),

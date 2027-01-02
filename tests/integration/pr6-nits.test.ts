@@ -288,7 +288,7 @@ describe('PR 6 reviewer nit regression tests', () => {
     });
     expect(blocked.status).toBe(429);
     const blockedJson = (await blocked.json()) as { error: { message: string } };
-    expect(blockedJson.error.message).toContain('monthly budget');
+    expect(blockedJson.error.message).toContain('monthly USD budget');
 
     // Raise monthly budget within the same minute; RPM slot must still be free!
     conn.db

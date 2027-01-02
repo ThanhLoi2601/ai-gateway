@@ -1,4 +1,5 @@
 import { type SQL, and, desc, eq, gte, lt, lte, or, sql } from 'drizzle-orm';
+import { type RequestTrace, parseSafeTrace } from '../core/trace.js';
 import type { AppDatabase } from './client.js';
 import { usageLogs, virtualKeys } from './schema.js';
 import type { UsageSource } from './usage-queue.js';
@@ -97,6 +98,10 @@ export interface UsageLogsPage {
   total: number;
   page: number;
   pageSize: number;
+}
+
+export interface UsageLogDetail extends UsageLogListItem {
+  trace: RequestTrace | null;
 }
 
 function roundUsd(value: number): number {
@@ -364,5 +369,66 @@ export function queryUsageLogs(
     total: Number(countRow?.total ?? 0),
     page,
     pageSize,
+  };
+}
+
+export function getUsageLogById(db: AppDatabase, id: string): UsageLogDetail | null {
+  const row = db
+    .select({
+      id: usageLogs.id,
+      requestId: usageLogs.requestId,
+      virtualKeyId: usageLogs.virtualKeyId,
+      virtualKeyName: virtualKeys.name,
+      requestedModel: usageLogs.requestedModel,
+      resolvedProvider: usageLogs.resolvedProvider,
+      resolvedModel: usageLogs.resolvedModel,
+      credentialLabel: usageLogs.credentialLabel,
+      isStream: usageLogs.isStream,
+      statusCode: usageLogs.statusCode,
+      errorCode: usageLogs.errorCode,
+      fallbackCount: usageLogs.fallbackCount,
+      latencyMs: usageLogs.latencyMs,
+      ttftMs: usageLogs.ttftMs,
+      inputTokens: usageLogs.inputTokens,
+      outputTokens: usageLogs.outputTokens,
+      cacheReadTokens: usageLogs.cacheReadTokens,
+      cacheWriteTokens: usageLogs.cacheWriteTokens,
+      costUsd: usageLogs.costUsd,
+      source: usageLogs.source,
+      traceJson: usageLogs.traceJson,
+      createdAt: usageLogs.createdAt,
+    })
+    .from(usageLogs)
+    .leftJoin(virtualKeys, eq(usageLogs.virtualKeyId, virtualKeys.id))
+    .where(eq(usageLogs.id, id))
+    .get();
+
+  if (!row) {
+    return null;
+  }
+
+  return {
+    id: row.id,
+    requestId: row.requestId,
+    virtualKeyId: row.virtualKeyId,
+    virtualKeyName: row.virtualKeyName ?? null,
+    requestedModel: row.requestedModel,
+    resolvedProvider: row.resolvedProvider,
+    resolvedModel: row.resolvedModel,
+    credentialLabel: row.credentialLabel,
+    isStream: row.isStream === 1,
+    statusCode: row.statusCode,
+    errorCode: row.errorCode,
+    fallbackCount: row.fallbackCount,
+    latencyMs: row.latencyMs,
+    ttftMs: row.ttftMs,
+    inputTokens: row.inputTokens,
+    outputTokens: row.outputTokens,
+    cacheReadTokens: row.cacheReadTokens,
+    cacheWriteTokens: row.cacheWriteTokens,
+    costUsd: roundUsd(row.costUsd),
+    source: row.source === 'playground' ? 'playground' : 'api',
+    trace: parseSafeTrace(row.traceJson),
+    createdAt: row.createdAt,
   };
 }

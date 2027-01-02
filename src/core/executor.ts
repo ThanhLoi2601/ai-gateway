@@ -50,15 +50,24 @@ import {
   isProviderSupportedForResponses,
   mapOpenAIResponsesErrorPayload,
 } from './openai-responses-passthrough.js';
-import type { PricingService } from './pricing.js';
+import type { PricingCatalog, PricingService } from './pricing.js';
 import type { GatewayRouter } from './router.js';
 import type { EffectiveProviderConfig, GatewayRuntime } from './runtime.js';
+import {
+  type RequestTrace,
+  type RequestTraceAttempt,
+  type TraceEndpoint,
+  type TraceProtocolMode,
+  extractSafeToolNames,
+  serializeSafeTrace,
+} from './trace.js';
 
 export interface ExecuteParams {
   canonicalRequest: CanonicalRequest;
   requestedModel: string;
   virtualKey?: AuthenticatedVirtualKey;
   usageSource?: UsageSource;
+  traceEndpoint?: TraceEndpoint;
   signal: AbortSignal;
 }
 
@@ -211,6 +220,7 @@ interface ExecutionSnapshot {
   router: GatewayRouter;
   keyPool: KeyPool;
   providers?: Map<string, EffectiveProviderConfig>;
+  pricingCatalog?: PricingCatalog;
 }
 
 function createClientAbortError(providerId?: string, model?: string): GatewayError {
@@ -290,6 +300,7 @@ export class GatewayExecutor {
         router: snap.router,
         keyPool: snap.keyPool,
         providers: snap.providers,
+        pricingCatalog: snap.pricingCatalog,
       };
     }
     if (!this.staticSnapshot) {
@@ -298,10 +309,41 @@ export class GatewayExecutor {
     return this.staticSnapshot;
   }
 
+  private calculateCost(
+    snapshot: ExecutionSnapshot,
+    providerType: ProviderType,
+    model: string,
+    usage: CanonicalUsage,
+    providerId?: string,
+  ): number {
+    if (snapshot.pricingCatalog) {
+      return snapshot.pricingCatalog.calculateCost(providerType, model, usage, providerId);
+    }
+    return this.pricing.calculateCost(providerType, model, usage, providerId);
+  }
+
+  private buildTraceJson(trace: RequestTrace): string {
+    return serializeSafeTrace(trace);
+  }
+
   async executeNonStream(params: ExecuteParams): Promise<NonStreamExecutionResult> {
     const startedAtMs = this.now();
     const snapshot = this.captureSnapshot();
-    const route = this.resolveRouteOrRecord(snapshot.router, params, false, startedAtMs);
+    const endpoint: TraceEndpoint = params.traceEndpoint ?? '/v1/chat/completions';
+    const toolNames = params.canonicalRequest.tools?.map((t) => t.name);
+    const route = this.resolveRouteOrRecord(snapshot.router, params, false, startedAtMs, endpoint);
+    const attempts: RequestTraceAttempt[] = [];
+    const requestedAlias = route.isAlias ? params.requestedModel : undefined;
+
+    const makeTraceJson = (clientAborted?: boolean): string =>
+      this.buildTraceJson({
+        endpoint,
+        protocolMode: 'canonical_translation',
+        requestedAlias,
+        attempts,
+        toolNames,
+        clientAborted,
+      });
 
     let lastError: GatewayError | undefined;
     let lastProviderId = route.targets[0]?.providerId ?? 'gateway';
@@ -326,6 +368,7 @@ export class GatewayExecutor {
         false,
         startedAtMs,
         targetIndex,
+        makeTraceJson(),
       );
 
       const triedLabels = new Set<string>();
@@ -344,6 +387,7 @@ export class GatewayExecutor {
             fallbackCount: targetIndex,
             latencyMs: this.now() - startedAtMs,
             ttftMs: null,
+            traceJson: makeTraceJson(true),
           });
           throw createClientAbortError(target.providerId, target.model);
         }
@@ -379,6 +423,7 @@ export class GatewayExecutor {
           model: target.model,
           stream: false,
         };
+        const attemptStartMs = this.now();
 
         try {
           const response = await adapter.invoke(targetRequest, {
@@ -390,13 +435,29 @@ export class GatewayExecutor {
             fetchImpl: this.fetchImpl,
           });
 
-          const latencyMs = this.now() - startedAtMs;
+          const finishedAtMs = this.now();
+          const latencyMs = finishedAtMs - startedAtMs;
+          const attemptLatencyMs = finishedAtMs - attemptStartMs;
           snapshot.keyPool.recordSuccess(target.providerId, credential.label);
 
-          const costUsd = this.pricing.calculateCost(
+          attempts.push({
+            attemptIndex: attempts.length,
+            provider: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            statusCode: 200,
+            latencyMs: attemptLatencyMs,
+            ttftMs: attemptLatencyMs,
+            errorCode: null,
+            outcome: 'success',
+          });
+
+          const costUsd = this.calculateCost(
+            snapshot,
             target.providerType,
             target.model,
             response.usage,
+            target.providerId,
           );
           this.recordUsageSafe({
             params,
@@ -410,6 +471,7 @@ export class GatewayExecutor {
             ttftMs: latencyMs,
             usage: response.usage,
             costUsd,
+            traceJson: makeTraceJson(),
           });
 
           return {
@@ -422,8 +484,20 @@ export class GatewayExecutor {
             costUsd,
           };
         } catch (error) {
+          const attemptLatencyMs = this.now() - attemptStartMs;
           const decision = classifyRetryability(error, params.signal);
           if (decision.failureKind === 'client_abort') {
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: 499,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: 'client_aborted',
+              outcome: 'aborted',
+            });
             this.recordUsageSafe({
               params,
               providerId: target.providerId,
@@ -435,6 +509,7 @@ export class GatewayExecutor {
               fallbackCount: targetIndex,
               latencyMs: this.now() - startedAtMs,
               ttftMs: null,
+              traceJson: makeTraceJson(true),
             });
             throw createClientAbortError(target.providerId, target.model);
           }
@@ -450,6 +525,17 @@ export class GatewayExecutor {
           );
 
           if (!decision.retryable) {
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: gatewayError.code,
+              outcome: 'failed',
+            });
             this.recordUsageSafe({
               params,
               providerId: target.providerId,
@@ -461,6 +547,7 @@ export class GatewayExecutor {
               fallbackCount: targetIndex,
               latencyMs: this.now() - startedAtMs,
               ttftMs: null,
+              traceJson: makeTraceJson(),
             });
             throw gatewayError;
           }
@@ -475,6 +562,21 @@ export class GatewayExecutor {
             fallbackCount: targetIndex,
           });
 
+          const willBreakProvider =
+            (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') &&
+            serverErrorRetries >= decision.maxSameProviderRetries;
+          attempts.push({
+            attemptIndex: attempts.length,
+            provider: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+            latencyMs: attemptLatencyMs,
+            ttftMs: null,
+            errorCode: gatewayError.code,
+            outcome: willBreakProvider ? 'fallback_next' : 'rotated_key',
+          });
+
           if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
             if (serverErrorRetries >= decision.maxSameProviderRetries) {
               break;
@@ -483,9 +585,20 @@ export class GatewayExecutor {
           }
         }
       }
+      const lastAttempt = attempts[attempts.length - 1];
+      if (lastAttempt && lastAttempt.outcome === 'rotated_key') {
+        lastAttempt.outcome = 'fallback_next';
+      }
     }
 
     const finalError = this.buildExhaustedError(lastError, route.targets.length);
+    const lastAttempt = attempts[attempts.length - 1];
+    if (
+      lastAttempt &&
+      (lastAttempt.outcome === 'rotated_key' || lastAttempt.outcome === 'fallback_next')
+    ) {
+      lastAttempt.outcome = 'failed';
+    }
     this.recordUsageSafe({
       params,
       providerId: lastProviderId,
@@ -497,6 +610,7 @@ export class GatewayExecutor {
       fallbackCount: Math.max(0, route.targets.length - 1),
       latencyMs: this.now() - startedAtMs,
       ttftMs: null,
+      traceJson: makeTraceJson(),
     });
     throw finalError;
   }
@@ -504,7 +618,21 @@ export class GatewayExecutor {
   async executeStream(params: ExecuteParams): Promise<StreamExecutionResult> {
     const startedAtMs = this.now();
     const snapshot = this.captureSnapshot();
-    const route = this.resolveRouteOrRecord(snapshot.router, params, true, startedAtMs);
+    const endpoint: TraceEndpoint = params.traceEndpoint ?? '/v1/chat/completions';
+    const toolNames = params.canonicalRequest.tools?.map((t) => t.name);
+    const route = this.resolveRouteOrRecord(snapshot.router, params, true, startedAtMs, endpoint);
+    const attempts: RequestTraceAttempt[] = [];
+    const requestedAlias = route.isAlias ? params.requestedModel : undefined;
+
+    const makeTraceJson = (clientAborted?: boolean): string =>
+      this.buildTraceJson({
+        endpoint,
+        protocolMode: 'canonical_translation',
+        requestedAlias,
+        attempts,
+        toolNames,
+        clientAborted,
+      });
 
     let lastError: GatewayError | undefined;
     let lastProviderId = route.targets[0]?.providerId ?? 'gateway';
@@ -529,6 +657,7 @@ export class GatewayExecutor {
         true,
         startedAtMs,
         targetIndex,
+        makeTraceJson(),
       );
 
       const triedLabels = new Set<string>();
@@ -547,6 +676,7 @@ export class GatewayExecutor {
             fallbackCount: targetIndex,
             latencyMs: this.now() - startedAtMs,
             ttftMs: null,
+            traceJson: makeTraceJson(true),
           });
           throw createClientAbortError(target.providerId, target.model);
         }
@@ -582,6 +712,7 @@ export class GatewayExecutor {
           model: target.model,
           stream: true,
         };
+        const attemptStartMs = this.now();
 
         let iterator: AsyncIterator<CanonicalStreamEvent> | undefined;
         let firstEvent: CanonicalStreamEvent;
@@ -635,8 +766,20 @@ export class GatewayExecutor {
             }
           }
 
+          const attemptLatencyMs = this.now() - attemptStartMs;
           const decision = classifyRetryability(error, params.signal);
           if (decision.failureKind === 'client_abort') {
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: 499,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: 'client_aborted',
+              outcome: 'aborted',
+            });
             this.recordUsageSafe({
               params,
               providerId: target.providerId,
@@ -648,6 +791,7 @@ export class GatewayExecutor {
               fallbackCount: targetIndex,
               latencyMs: this.now() - startedAtMs,
               ttftMs: null,
+              traceJson: makeTraceJson(true),
             });
             throw createClientAbortError(target.providerId, target.model);
           }
@@ -663,6 +807,17 @@ export class GatewayExecutor {
           );
 
           if (!decision.retryable) {
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: gatewayError.code,
+              outcome: 'failed',
+            });
             this.recordUsageSafe({
               params,
               providerId: target.providerId,
@@ -674,6 +829,7 @@ export class GatewayExecutor {
               fallbackCount: targetIndex,
               latencyMs: this.now() - startedAtMs,
               ttftMs: null,
+              traceJson: makeTraceJson(),
             });
             throw gatewayError;
           }
@@ -686,6 +842,21 @@ export class GatewayExecutor {
             failureKind: decision.failureKind,
             statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
             fallbackCount: targetIndex,
+          });
+
+          const willBreakProvider =
+            (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') &&
+            serverErrorRetries >= decision.maxSameProviderRetries;
+          attempts.push({
+            attemptIndex: attempts.length,
+            provider: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+            latencyMs: attemptLatencyMs,
+            ttftMs: null,
+            errorCode: gatewayError.code,
+            outcome: willBreakProvider ? 'fallback_next' : 'rotated_key',
           });
 
           if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
@@ -707,17 +878,26 @@ export class GatewayExecutor {
         const committedFallbackCount = targetIndex;
 
         const wrapped = this.wrapCommittedStream({
+          snapshot,
           keyPool: snapshot.keyPool,
           iterator: committedIterator,
           firstEvent,
           firstEventAtMs,
           startedAtMs,
+          attemptStartMs,
           providerId: committedProviderId,
           providerType: committedProviderType,
           resolvedModel: committedModel,
           credentialLabel: committedLabel,
           fallbackCount: committedFallbackCount,
           params,
+          traceContext: {
+            endpoint,
+            protocolMode: 'canonical_translation',
+            requestedAlias,
+            priorAttempts: attempts,
+            toolNames,
+          },
         });
 
         return {
@@ -729,9 +909,20 @@ export class GatewayExecutor {
           getMetrics: wrapped.getMetrics,
         };
       }
+      const lastAttempt = attempts[attempts.length - 1];
+      if (lastAttempt && lastAttempt.outcome === 'rotated_key') {
+        lastAttempt.outcome = 'fallback_next';
+      }
     }
 
     const finalError = this.buildExhaustedError(lastError, route.targets.length);
+    const lastAttempt = attempts[attempts.length - 1];
+    if (
+      lastAttempt &&
+      (lastAttempt.outcome === 'rotated_key' || lastAttempt.outcome === 'fallback_next')
+    ) {
+      lastAttempt.outcome = 'failed';
+    }
     this.recordUsageSafe({
       params,
       providerId: lastProviderId,
@@ -743,6 +934,7 @@ export class GatewayExecutor {
       fallbackCount: Math.max(0, route.targets.length - 1),
       latencyMs: this.now() - startedAtMs,
       ttftMs: null,
+      traceJson: makeTraceJson(),
     });
     throw finalError;
   }
@@ -752,6 +944,8 @@ export class GatewayExecutor {
   ): Promise<AnthropicExecutionResult> {
     const startedAtMs = this.now();
     const snapshot = this.captureSnapshot();
+    const endpoint: TraceEndpoint = '/v1/messages';
+    const toolNames = extractSafeToolNames(params.rawPayload.tools);
     const route = this.resolveRouteByFieldsOrRecord(snapshot.router, {
       requestId: params.requestId,
       requestedModel: params.requestedModel,
@@ -759,7 +953,20 @@ export class GatewayExecutor {
       usageSource: params.usageSource,
       isStream: params.stream,
       startedAtMs,
+      endpoint,
     });
+    const attempts: RequestTraceAttempt[] = [];
+    const requestedAlias = route.isAlias ? params.requestedModel : undefined;
+
+    const makeTraceJson = (protocolMode: TraceProtocolMode, clientAborted?: boolean): string =>
+      this.buildTraceJson({
+        endpoint,
+        protocolMode,
+        requestedAlias,
+        attempts,
+        toolNames,
+        clientAborted,
+      });
 
     const recordUsage = (input: {
       providerId: string;
@@ -772,6 +979,8 @@ export class GatewayExecutor {
       ttftMs: number | null;
       usage?: CanonicalUsage;
       costUsd?: number;
+      protocolMode?: TraceProtocolMode;
+      clientAborted?: boolean;
     }): void => {
       if (!params.virtualKey) {
         return;
@@ -795,6 +1004,7 @@ export class GatewayExecutor {
         cacheWriteTokens: input.usage?.cacheWriteTokens ?? 0,
         costUsd: input.costUsd ?? 0,
         source: params.usageSource ?? 'api',
+        traceJson: makeTraceJson(input.protocolMode ?? 'native_passthrough', input.clientAborted),
         createdAt: this.now(),
       });
     };
@@ -872,6 +1082,8 @@ export class GatewayExecutor {
           );
           let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
+          const attemptStartMs = this.now();
+
           try {
             const upstreamBody: Record<string, unknown> = {
               ...params.rawPayload,
@@ -925,12 +1137,25 @@ export class GatewayExecutor {
                 });
               }
 
-              const latencyMs = this.now() - startedAtMs;
+              const finishedAtMs = this.now();
+              const latencyMs = finishedAtMs - startedAtMs;
+              const attemptLatencyMs = finishedAtMs - attemptStartMs;
               const usage = extractAnthropicNonStreamUsageFromParsed(parsedBody);
               const costUsd = usage
-                ? this.pricing.calculateCost('anthropic', target.model, usage)
+                ? this.calculateCost(snapshot, 'anthropic', target.model, usage, target.providerId)
                 : 0;
               snapshot.keyPool.recordSuccess(target.providerId, credential.label);
+              attempts.push({
+                attemptIndex: attempts.length,
+                provider: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+                statusCode: 200,
+                latencyMs: attemptLatencyMs,
+                ttftMs: attemptLatencyMs,
+                errorCode: null,
+                outcome: 'success',
+              });
               recordUsage({
                 providerId: target.providerId,
                 resolvedModel: target.model,
@@ -941,6 +1166,7 @@ export class GatewayExecutor {
                 ttftMs: latencyMs,
                 usage,
                 costUsd,
+                protocolMode: 'native_passthrough',
               });
 
               return {
@@ -1060,11 +1286,30 @@ export class GatewayExecutor {
                   errorCode = 'client_aborted';
                 }
 
-                const latencyMs = getNow() - startedAtMs;
+                const finishedAtMs = getNow();
+                const latencyMs = finishedAtMs - startedAtMs;
                 const ttftMs = (tap.firstTokenAtMs ?? firstChunkAtMs) - startedAtMs;
                 const costUsd = tap.usage
-                  ? this.pricing.calculateCost('anthropic', committedModel, tap.usage)
+                  ? this.calculateCost(
+                      snapshot,
+                      'anthropic',
+                      committedModel,
+                      tap.usage,
+                      committedProviderId,
+                    )
                   : 0;
+                const aborted = statusCode === 499 || params.signal.aborted;
+                attempts.push({
+                  attemptIndex: attempts.length,
+                  provider: committedProviderId,
+                  model: committedModel,
+                  credentialLabel: committedLabel,
+                  statusCode,
+                  latencyMs: finishedAtMs - attemptStartMs,
+                  ttftMs: (tap.firstTokenAtMs ?? firstChunkAtMs) - attemptStartMs,
+                  errorCode,
+                  outcome: aborted ? 'aborted' : errorCode === null ? 'success' : 'failed',
+                });
 
                 recordUsage({
                   providerId: committedProviderId,
@@ -1077,6 +1322,8 @@ export class GatewayExecutor {
                   ttftMs,
                   usage: tap.usage,
                   costUsd,
+                  protocolMode: 'native_passthrough',
+                  clientAborted: aborted || undefined,
                 });
               })();
 
@@ -1211,6 +1458,7 @@ export class GatewayExecutor {
             }
             abortState.cleanup();
 
+            const attemptLatencyMs = this.now() - attemptStartMs;
             const normalized = normalizeTransportError(
               error,
               params.signal,
@@ -1221,6 +1469,17 @@ export class GatewayExecutor {
             );
             const decision = classifyRetryability(normalized, params.signal);
             if (decision.failureKind === 'client_abort') {
+              attempts.push({
+                attemptIndex: attempts.length,
+                provider: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+                statusCode: 499,
+                latencyMs: attemptLatencyMs,
+                ttftMs: null,
+                errorCode: 'client_aborted',
+                outcome: 'aborted',
+              });
               recordUsage({
                 providerId: target.providerId,
                 resolvedModel: target.model,
@@ -1230,6 +1489,8 @@ export class GatewayExecutor {
                 fallbackCount: targetIndex,
                 latencyMs: this.now() - startedAtMs,
                 ttftMs: null,
+                protocolMode: 'native_passthrough',
+                clientAborted: true,
               });
               throw createClientAbortError(target.providerId, target.model);
             }
@@ -1244,6 +1505,17 @@ export class GatewayExecutor {
             );
 
             if (!decision.retryable) {
+              attempts.push({
+                attemptIndex: attempts.length,
+                provider: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+                statusCode: normalized.upstreamStatus ?? normalized.status,
+                latencyMs: attemptLatencyMs,
+                ttftMs: null,
+                errorCode: normalized.code,
+                outcome: 'failed',
+              });
               recordUsage({
                 providerId: target.providerId,
                 resolvedModel: target.model,
@@ -1253,6 +1525,7 @@ export class GatewayExecutor {
                 fallbackCount: targetIndex,
                 latencyMs: this.now() - startedAtMs,
                 ttftMs: null,
+                protocolMode: 'native_passthrough',
               });
               throw normalized;
             }
@@ -1267,6 +1540,21 @@ export class GatewayExecutor {
               fallbackCount: targetIndex,
             });
 
+            const willBreakProvider =
+              (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') &&
+              serverErrorRetries >= decision.maxSameProviderRetries;
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: normalized.upstreamStatus ?? normalized.status,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: normalized.code,
+              outcome: willBreakProvider ? 'fallback_next' : 'rotated_key',
+            });
+
             if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
               if (serverErrorRetries >= decision.maxSameProviderRetries) {
                 break;
@@ -1274,6 +1562,10 @@ export class GatewayExecutor {
               serverErrorRetries += 1;
             }
           }
+        }
+        const lastPassAttempt = attempts[attempts.length - 1];
+        if (lastPassAttempt && lastPassAttempt.outcome === 'rotated_key') {
+          lastPassAttempt.outcome = 'fallback_next';
         }
         continue;
       }
@@ -1371,6 +1663,7 @@ export class GatewayExecutor {
           model: target.model,
           stream: params.stream,
         };
+        const attemptStartMs = this.now();
 
         if (!params.stream) {
           try {
@@ -1383,13 +1676,28 @@ export class GatewayExecutor {
               fetchImpl: this.fetchImpl,
             });
 
-            const latencyMs = this.now() - startedAtMs;
+            const finishedAtMs = this.now();
+            const latencyMs = finishedAtMs - startedAtMs;
+            const attemptLatencyMs = finishedAtMs - attemptStartMs;
             snapshot.keyPool.recordSuccess(target.providerId, credential.label);
-            const costUsd = this.pricing.calculateCost(
+            const costUsd = this.calculateCost(
+              snapshot,
               target.providerType,
               target.model,
               response.usage,
+              target.providerId,
             );
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: 200,
+              latencyMs: attemptLatencyMs,
+              ttftMs: attemptLatencyMs,
+              errorCode: null,
+              outcome: 'success',
+            });
             recordUsage({
               providerId: target.providerId,
               resolvedModel: target.model,
@@ -1400,6 +1708,7 @@ export class GatewayExecutor {
               ttftMs: latencyMs,
               usage: response.usage,
               costUsd,
+              protocolMode: 'canonical_translation',
             });
 
             return {
@@ -1413,8 +1722,20 @@ export class GatewayExecutor {
               costUsd,
             };
           } catch (error) {
+            const attemptLatencyMs = this.now() - attemptStartMs;
             const decision = classifyRetryability(error, params.signal);
             if (decision.failureKind === 'client_abort') {
+              attempts.push({
+                attemptIndex: attempts.length,
+                provider: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+                statusCode: 499,
+                latencyMs: attemptLatencyMs,
+                ttftMs: null,
+                errorCode: 'client_aborted',
+                outcome: 'aborted',
+              });
               recordUsage({
                 providerId: target.providerId,
                 resolvedModel: target.model,
@@ -1424,6 +1745,8 @@ export class GatewayExecutor {
                 fallbackCount: targetIndex,
                 latencyMs: this.now() - startedAtMs,
                 ttftMs: null,
+                protocolMode: 'canonical_translation',
+                clientAborted: true,
               });
               throw createClientAbortError(target.providerId, target.model);
             }
@@ -1439,6 +1762,17 @@ export class GatewayExecutor {
             );
 
             if (!decision.retryable) {
+              attempts.push({
+                attemptIndex: attempts.length,
+                provider: target.providerId,
+                model: target.model,
+                credentialLabel: credential.label,
+                statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+                latencyMs: attemptLatencyMs,
+                ttftMs: null,
+                errorCode: gatewayError.code,
+                outcome: 'failed',
+              });
               recordUsage({
                 providerId: target.providerId,
                 resolvedModel: target.model,
@@ -1448,9 +1782,25 @@ export class GatewayExecutor {
                 fallbackCount: targetIndex,
                 latencyMs: this.now() - startedAtMs,
                 ttftMs: null,
+                protocolMode: 'canonical_translation',
               });
               throw gatewayError;
             }
+
+            const willBreakProvider =
+              (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') &&
+              serverErrorRetries >= decision.maxSameProviderRetries;
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: gatewayError.code,
+              outcome: willBreakProvider ? 'fallback_next' : 'rotated_key',
+            });
 
             if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
               if (serverErrorRetries >= decision.maxSameProviderRetries) {
@@ -1515,8 +1865,20 @@ export class GatewayExecutor {
             }
           }
 
+          const attemptLatencyMs = this.now() - attemptStartMs;
           const decision = classifyRetryability(error, params.signal);
           if (decision.failureKind === 'client_abort') {
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: 499,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: 'client_aborted',
+              outcome: 'aborted',
+            });
             recordUsage({
               providerId: target.providerId,
               resolvedModel: target.model,
@@ -1526,6 +1888,8 @@ export class GatewayExecutor {
               fallbackCount: targetIndex,
               latencyMs: this.now() - startedAtMs,
               ttftMs: null,
+              protocolMode: 'canonical_translation',
+              clientAborted: true,
             });
             throw createClientAbortError(target.providerId, target.model);
           }
@@ -1541,6 +1905,17 @@ export class GatewayExecutor {
           );
 
           if (!decision.retryable) {
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: gatewayError.code,
+              outcome: 'failed',
+            });
             recordUsage({
               providerId: target.providerId,
               resolvedModel: target.model,
@@ -1550,9 +1925,25 @@ export class GatewayExecutor {
               fallbackCount: targetIndex,
               latencyMs: this.now() - startedAtMs,
               ttftMs: null,
+              protocolMode: 'canonical_translation',
             });
             throw gatewayError;
           }
+
+          const willBreakProvider =
+            (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') &&
+            serverErrorRetries >= decision.maxSameProviderRetries;
+          attempts.push({
+            attemptIndex: attempts.length,
+            provider: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            statusCode: gatewayError.upstreamStatus ?? gatewayError.status,
+            latencyMs: attemptLatencyMs,
+            ttftMs: null,
+            errorCode: gatewayError.code,
+            outcome: willBreakProvider ? 'fallback_next' : 'rotated_key',
+          });
 
           if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
             if (serverErrorRetries >= decision.maxSameProviderRetries) {
@@ -1564,17 +1955,26 @@ export class GatewayExecutor {
         }
 
         const wrapped = this.wrapCommittedStream({
+          snapshot,
           keyPool: snapshot.keyPool,
           iterator,
           firstEvent,
           firstEventAtMs: this.now(),
           startedAtMs,
+          attemptStartMs,
           providerId: target.providerId,
           providerType: target.providerType,
           resolvedModel: target.model,
           credentialLabel: credential.label,
           fallbackCount: targetIndex,
           params: executeParams,
+          traceContext: {
+            endpoint,
+            protocolMode: 'canonical_translation',
+            requestedAlias,
+            priorAttempts: attempts,
+            toolNames,
+          },
         });
 
         return {
@@ -1776,6 +2176,8 @@ export class GatewayExecutor {
   ): Promise<OpenAIResponsesExecutionResult> {
     const startedAtMs = this.now();
     const snapshot = this.captureSnapshot();
+    const endpoint: TraceEndpoint = '/v1/responses';
+    const toolNames = extractSafeToolNames(params.rawPayload.tools);
     const route = this.resolveRouteByFieldsOrRecord(snapshot.router, {
       requestId: params.requestId,
       requestedModel: params.requestedModel,
@@ -1783,7 +2185,10 @@ export class GatewayExecutor {
       usageSource: params.usageSource,
       isStream: params.stream,
       startedAtMs,
+      endpoint,
     });
+    const attempts: RequestTraceAttempt[] = [];
+    const requestedAlias = route.isAlias ? params.requestedModel : undefined;
 
     const recordUsage = (input: {
       providerId: string;
@@ -1796,6 +2201,7 @@ export class GatewayExecutor {
       ttftMs: number | null;
       usage?: CanonicalUsage;
       costUsd?: number;
+      clientAborted?: boolean;
     }): void => {
       if (!params.virtualKey) {
         return;
@@ -1819,6 +2225,14 @@ export class GatewayExecutor {
         cacheWriteTokens: input.usage?.cacheWriteTokens ?? 0,
         costUsd: input.costUsd ?? 0,
         source: params.usageSource ?? 'api',
+        traceJson: this.buildTraceJson({
+          endpoint,
+          protocolMode: 'native_passthrough',
+          requestedAlias,
+          attempts,
+          toolNames,
+          clientAborted: input.clientAborted,
+        }),
         createdAt: this.now(),
       });
     };
@@ -1918,6 +2332,8 @@ export class GatewayExecutor {
         );
         let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
+        const attemptStartMs = this.now();
+
         try {
           const upstreamBody: Record<string, unknown> = {
             ...params.rawPayload,
@@ -1966,12 +2382,31 @@ export class GatewayExecutor {
               });
             }
 
-            const latencyMs = this.now() - startedAtMs;
+            const finishedAtMs = this.now();
+            const latencyMs = finishedAtMs - startedAtMs;
+            const attemptLatencyMs = finishedAtMs - attemptStartMs;
             const usage = extractOpenAIResponsesNonStreamUsageFromParsed(parsedBody);
             const costUsd = usage
-              ? this.pricing.calculateCost(target.providerType, target.model, usage)
+              ? this.calculateCost(
+                  snapshot,
+                  target.providerType,
+                  target.model,
+                  usage,
+                  target.providerId,
+                )
               : 0;
             snapshot.keyPool.recordSuccess(target.providerId, credential.label);
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: 200,
+              latencyMs: attemptLatencyMs,
+              ttftMs: attemptLatencyMs,
+              errorCode: null,
+              outcome: 'success',
+            });
             recordUsage({
               providerId: target.providerId,
               resolvedModel: target.model,
@@ -2102,11 +2537,30 @@ export class GatewayExecutor {
                 errorCode = 'client_aborted';
               }
 
-              const latencyMs = getNow() - startedAtMs;
+              const finishedAtMs = getNow();
+              const latencyMs = finishedAtMs - startedAtMs;
               const ttftMs = (tap.firstTokenAtMs ?? firstChunkAtMs) - startedAtMs;
               const costUsd = tap.usage
-                ? this.pricing.calculateCost(committedProviderType, committedModel, tap.usage)
+                ? this.calculateCost(
+                    snapshot,
+                    committedProviderType,
+                    committedModel,
+                    tap.usage,
+                    committedProviderId,
+                  )
                 : 0;
+              const aborted = statusCode === 499 || params.signal.aborted;
+              attempts.push({
+                attemptIndex: attempts.length,
+                provider: committedProviderId,
+                model: committedModel,
+                credentialLabel: committedLabel,
+                statusCode,
+                latencyMs: finishedAtMs - attemptStartMs,
+                ttftMs: (tap.firstTokenAtMs ?? firstChunkAtMs) - attemptStartMs,
+                errorCode,
+                outcome: aborted ? 'aborted' : errorCode === null ? 'success' : 'failed',
+              });
 
               recordUsage({
                 providerId: committedProviderId,
@@ -2119,6 +2573,7 @@ export class GatewayExecutor {
                 ttftMs,
                 usage: tap.usage,
                 costUsd,
+                clientAborted: aborted || undefined,
               });
             })();
 
@@ -2249,6 +2704,7 @@ export class GatewayExecutor {
           }
           abortState.cleanup();
 
+          const attemptLatencyMs = this.now() - attemptStartMs;
           const normalized = normalizeTransportError(
             error,
             params.signal,
@@ -2259,6 +2715,17 @@ export class GatewayExecutor {
           );
           const decision = classifyRetryability(normalized, params.signal);
           if (decision.failureKind === 'client_abort') {
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: 499,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: 'client_aborted',
+              outcome: 'aborted',
+            });
             recordUsage({
               providerId: target.providerId,
               resolvedModel: target.model,
@@ -2268,6 +2735,7 @@ export class GatewayExecutor {
               fallbackCount: targetIndex,
               latencyMs: this.now() - startedAtMs,
               ttftMs: null,
+              clientAborted: true,
             });
             throw createClientAbortError(target.providerId, target.model);
           }
@@ -2282,6 +2750,17 @@ export class GatewayExecutor {
           );
 
           if (!decision.retryable) {
+            attempts.push({
+              attemptIndex: attempts.length,
+              provider: target.providerId,
+              model: target.model,
+              credentialLabel: credential.label,
+              statusCode: normalized.upstreamStatus ?? normalized.status,
+              latencyMs: attemptLatencyMs,
+              ttftMs: null,
+              errorCode: normalized.code,
+              outcome: 'failed',
+            });
             recordUsage({
               providerId: target.providerId,
               resolvedModel: target.model,
@@ -2305,6 +2784,21 @@ export class GatewayExecutor {
             fallbackCount: targetIndex,
           });
 
+          const willBreakProvider =
+            (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') &&
+            serverErrorRetries >= decision.maxSameProviderRetries;
+          attempts.push({
+            attemptIndex: attempts.length,
+            provider: target.providerId,
+            model: target.model,
+            credentialLabel: credential.label,
+            statusCode: normalized.upstreamStatus ?? normalized.status,
+            latencyMs: attemptLatencyMs,
+            ttftMs: null,
+            errorCode: normalized.code,
+            outcome: willBreakProvider ? 'fallback_next' : 'rotated_key',
+          });
+
           if (decision.failureKind === 'server_error' || decision.failureKind === 'timeout') {
             if (serverErrorRetries >= decision.maxSameProviderRetries) {
               break;
@@ -2313,6 +2807,19 @@ export class GatewayExecutor {
           }
         }
       }
+      const lastRespAttempt = attempts[attempts.length - 1];
+      if (lastRespAttempt && lastRespAttempt.outcome === 'rotated_key') {
+        lastRespAttempt.outcome = 'fallback_next';
+      }
+    }
+
+    const lastExhaustedAttempt = attempts[attempts.length - 1];
+    if (
+      lastExhaustedAttempt &&
+      (lastExhaustedAttempt.outcome === 'rotated_key' ||
+        lastExhaustedAttempt.outcome === 'fallback_next')
+    ) {
+      lastExhaustedAttempt.outcome = 'failed';
     }
 
     if (!lastError && unsupportedError) {
@@ -2344,17 +2851,26 @@ export class GatewayExecutor {
   }
 
   private wrapCommittedStream(args: {
+    snapshot: ExecutionSnapshot;
     keyPool: KeyPool;
     iterator: AsyncIterator<CanonicalStreamEvent>;
     firstEvent: CanonicalStreamEvent;
     firstEventAtMs: number;
     startedAtMs: number;
+    attemptStartMs: number;
     providerId: string;
     providerType: ProviderType;
     resolvedModel: string;
     credentialLabel: string;
     fallbackCount: number;
     params: ExecuteParams;
+    traceContext: {
+      endpoint: TraceEndpoint;
+      protocolMode: TraceProtocolMode;
+      requestedAlias?: string;
+      priorAttempts: RequestTraceAttempt[];
+      toolNames?: string[];
+    };
   }): {
     stream: AsyncIterable<CanonicalStreamEvent>;
     getMetrics: () => StreamExecutionMetrics;
@@ -2376,7 +2892,13 @@ export class GatewayExecutor {
         ? (firstTokenAtMs ?? args.firstEventAtMs) - args.startedAtMs
         : null;
       const costUsd = latestUsage
-        ? this.pricing.calculateCost(args.providerType, args.resolvedModel, latestUsage)
+        ? this.calculateCost(
+            args.snapshot,
+            args.providerType,
+            args.resolvedModel,
+            latestUsage,
+            args.providerId,
+          )
         : 0;
       return {
         ttftMs,
@@ -2430,14 +2952,38 @@ export class GatewayExecutor {
           errorCode = 'client_aborted';
         }
 
-        const latencyMs = this.now() - args.startedAtMs;
+        const finishedAtMs = this.now();
+        const latencyMs = finishedAtMs - args.startedAtMs;
         finalizedLatencyMs = latencyMs;
         const ttftMs = firstEventConsumed
           ? (firstTokenAtMs ?? args.firstEventAtMs) - args.startedAtMs
           : null;
         const costUsd = latestUsage
-          ? this.pricing.calculateCost(args.providerType, args.resolvedModel, latestUsage)
+          ? this.calculateCost(
+              args.snapshot,
+              args.providerType,
+              args.resolvedModel,
+              latestUsage,
+              args.providerId,
+            )
           : 0;
+        const aborted = statusCode === 499 || args.params.signal.aborted;
+        const finalAttempts: RequestTraceAttempt[] = [
+          ...args.traceContext.priorAttempts,
+          {
+            attemptIndex: args.traceContext.priorAttempts.length,
+            provider: args.providerId,
+            model: args.resolvedModel,
+            credentialLabel: args.credentialLabel,
+            statusCode,
+            latencyMs: finishedAtMs - args.attemptStartMs,
+            ttftMs: firstEventConsumed
+              ? (firstTokenAtMs ?? args.firstEventAtMs) - args.attemptStartMs
+              : null,
+            errorCode,
+            outcome: aborted ? 'aborted' : errorCode === null ? 'success' : 'failed',
+          },
+        ];
 
         this.recordUsageSafe({
           params: args.params,
@@ -2452,6 +2998,14 @@ export class GatewayExecutor {
           ttftMs,
           usage: latestUsage,
           costUsd,
+          traceJson: this.buildTraceJson({
+            endpoint: args.traceContext.endpoint,
+            protocolMode: args.traceContext.protocolMode,
+            requestedAlias: args.traceContext.requestedAlias,
+            attempts: finalAttempts,
+            toolNames: args.traceContext.toolNames,
+            clientAborted: aborted || undefined,
+          }),
         });
       })();
 
@@ -2561,6 +3115,7 @@ export class GatewayExecutor {
     params: ExecuteParams,
     isStream: boolean,
     startedAtMs: number,
+    endpoint: TraceEndpoint = '/v1/chat/completions',
   ) {
     return this.resolveRouteByFieldsOrRecord(router, {
       requestId: params.canonicalRequest.requestId,
@@ -2569,6 +3124,7 @@ export class GatewayExecutor {
       usageSource: params.usageSource,
       isStream,
       startedAtMs,
+      endpoint,
     });
   }
 
@@ -2581,6 +3137,7 @@ export class GatewayExecutor {
       usageSource?: UsageSource;
       isStream: boolean;
       startedAtMs: number;
+      endpoint?: TraceEndpoint;
     },
   ) {
     try {
@@ -2610,6 +3167,10 @@ export class GatewayExecutor {
           cacheWriteTokens: 0,
           costUsd: 0,
           source: fields.usageSource ?? 'api',
+          traceJson: this.buildTraceJson({
+            endpoint: fields.endpoint ?? '/v1/chat/completions',
+            attempts: [],
+          }),
           createdAt: this.now(),
         });
       }
@@ -2625,6 +3186,7 @@ export class GatewayExecutor {
     isStream: boolean,
     startedAtMs: number,
     fallbackCount: number,
+    traceJson?: string | null,
   ) {
     try {
       return this.registry.get(providerType);
@@ -2642,6 +3204,7 @@ export class GatewayExecutor {
         fallbackCount,
         latencyMs: this.now() - startedAtMs,
         ttftMs: null,
+        traceJson,
       });
       throw gatewayError;
     }
@@ -2711,6 +3274,7 @@ export class GatewayExecutor {
     ttftMs: number | null;
     usage?: CanonicalUsage;
     costUsd?: number;
+    traceJson?: string | null;
   }): void {
     const virtualKey = input.params.virtualKey;
     if (!virtualKey) {
@@ -2736,6 +3300,7 @@ export class GatewayExecutor {
       cacheWriteTokens: input.usage?.cacheWriteTokens ?? 0,
       costUsd: input.costUsd ?? 0,
       source: input.params.usageSource ?? 'api',
+      traceJson: input.traceJson ?? null,
       createdAt: this.now(),
     });
   }

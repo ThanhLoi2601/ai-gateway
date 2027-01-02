@@ -1,12 +1,17 @@
 import type { MiddlewareHandler } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
+import { BudgetGuard, formatBudgetExceededMessage } from '../core/budget-guard.js';
+import { SlidingWindowRateLimiter } from '../core/rate-limiter.js';
+import { type TraceEndpoint, serializeSafeTrace } from '../core/trace.js';
 import type { AppDatabase } from '../db/client.js';
 import type { UsageQueue } from '../db/usage-queue.js';
-import { getVirtualKeySpendSince } from '../db/usage.js';
 import {
   ADMIN_PLAYGROUND_VIRTUAL_KEY_ID,
   findVirtualKeyByHash,
   parseAllowedModels,
+  resolveEffectiveMaxUsdPerDay,
+  resolveEffectiveMaxUsdPerMonth,
+  resolveEffectiveRpmLimit,
 } from '../db/virtual-keys.js';
 import {
   isAnthropicMessagesPath,
@@ -16,7 +21,6 @@ import {
 import { hashVirtualKey } from '../security/hash.js';
 import { extractBearerToken } from './bearer.js';
 
-const RPM_WINDOW_MS = 60_000;
 export const DEFAULT_VKEY_MAX_TRACKED_KEYS = 10_000;
 
 export interface AuthenticatedVirtualKey {
@@ -24,6 +28,9 @@ export interface AuthenticatedVirtualKey {
   name: string;
   keyPrefix: string;
   allowedModels: string[] | null;
+  rpmLimit?: number | null;
+  maxUsdPerDay?: number | null;
+  maxUsdPerMonth?: number | null;
   rateLimitRpm: number | null;
   monthlyBudgetUsd: number | null;
 }
@@ -34,89 +41,14 @@ export interface GatewayVariables {
   adminAuthMode?: 'cookie' | 'bearer';
 }
 
-export interface VirtualKeyRateLimiterOptions {
-  maxTrackedKeys?: number;
-  now?: () => number;
-}
-
-export type VirtualKeyRateLimitResult =
-  | { allowed: true }
-  | { allowed: false; retryAfterSec: number };
-
-export class VirtualKeyRateLimiter {
-  private readonly maxTrackedKeys: number;
-  private readonly now: () => number;
-  private readonly hits = new Map<string, number[]>();
-
-  constructor(options: VirtualKeyRateLimiterOptions = {}) {
-    this.maxTrackedKeys = Math.max(1, options.maxTrackedKeys ?? DEFAULT_VKEY_MAX_TRACKED_KEYS);
-    this.now = options.now ?? (() => Date.now());
-  }
-
-  consume(virtualKeyId: string, limitRpm: number): VirtualKeyRateLimitResult {
-    const nowMs = this.now();
-    const active = this.prune(virtualKeyId, nowMs);
-    if (active.length >= limitRpm) {
-      const oldest = active[0] ?? nowMs;
-      const retryAfterMs = Math.max(1, oldest + RPM_WINDOW_MS - nowMs);
-      return {
-        allowed: false,
-        retryAfterSec: Math.max(1, Math.ceil(retryAfterMs / 1000)),
-      };
-    }
-
-    if (!this.hits.has(virtualKeyId) && this.hits.size >= this.maxTrackedKeys) {
-      this.pruneExpiredEntries(nowMs);
-      while (this.hits.size >= this.maxTrackedKeys) {
-        const oldestKey = this.hits.keys().next().value;
-        if (oldestKey === undefined) {
-          break;
-        }
-        this.hits.delete(oldestKey);
-      }
-    }
-
-    active.push(nowMs);
-    this.hits.delete(virtualKeyId);
-    this.hits.set(virtualKeyId, active);
-    return { allowed: true };
-  }
-
-  private pruneExpiredEntries(nowMs: number): void {
-    const cutoff = nowMs - RPM_WINDOW_MS;
-    for (const [key, timestamps] of this.hits.entries()) {
-      const active = timestamps.filter((ts) => ts > cutoff);
-      if (active.length === 0) {
-        this.hits.delete(key);
-      } else if (active.length !== timestamps.length) {
-        this.hits.set(key, active);
-      }
-    }
-  }
-
-  private prune(virtualKeyId: string, nowMs: number): number[] {
-    const existing = this.hits.get(virtualKeyId);
-    if (!existing || existing.length === 0) {
-      return [];
-    }
-    const cutoff = nowMs - RPM_WINDOW_MS;
-    const active = existing.filter((ts) => ts > cutoff);
-    if (active.length === 0) {
-      this.hits.delete(virtualKeyId);
-      return [];
-    }
-    if (active.length !== existing.length) {
-      this.hits.set(virtualKeyId, active);
-    }
-    return active;
-  }
-}
+export { SlidingWindowRateLimiter as VirtualKeyRateLimiter };
 
 export interface VirtualKeyAuthOptions {
   errorFormat?: 'openai' | 'anthropic' | 'auto';
   allowXApiKey?: boolean;
   usageQueue?: UsageQueue;
-  rateLimiter?: VirtualKeyRateLimiter;
+  rateLimiter?: SlidingWindowRateLimiter;
+  budgetGuard?: BudgetGuard;
   now?: () => number;
 }
 
@@ -130,9 +62,20 @@ export function isModelAllowed(
   return virtualKey.allowedModels.includes(requestedModel);
 }
 
-function getUtcMonthStartMs(nowMs: number): number {
-  const date = new Date(nowMs);
-  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+function resolveTraceEndpoint(pathname: string): TraceEndpoint | null {
+  if (pathname === '/v1/chat/completions' || pathname === '/chat/completions') {
+    return '/v1/chat/completions';
+  }
+  if (pathname === '/v1/responses' || pathname === '/responses') {
+    return '/v1/responses';
+  }
+  if (pathname === '/v1/messages' || pathname === '/messages') {
+    return '/v1/messages';
+  }
+  if (pathname === '/v1/messages/count_tokens' || pathname === '/messages/count_tokens') {
+    return '/v1/messages/count_tokens';
+  }
+  return null;
 }
 
 export function createVirtualKeyAuthMiddleware(
@@ -141,7 +84,10 @@ export function createVirtualKeyAuthMiddleware(
 ): MiddlewareHandler<{ Variables: GatewayVariables }> {
   const errorFormat = options?.errorFormat ?? 'auto';
   const now = options?.now ?? (() => Date.now());
-  const rateLimiter = options?.rateLimiter ?? new VirtualKeyRateLimiter({ now });
+  const rateLimiter =
+    options?.rateLimiter ?? new SlidingWindowRateLimiter({ now, enableCleanupTimer: false });
+  const budgetGuard =
+    options?.budgetGuard ?? new BudgetGuard({ db, usageQueue: options?.usageQueue, now });
 
   return async (c, next) => {
     const isAnthropicPath = isAnthropicMessagesPath(c.req.path);
@@ -193,28 +139,104 @@ export function createVirtualKeyAuthMiddleware(
       });
     }
 
-    if (record.monthlyBudgetUsd !== null) {
-      const monthStartMs = getUtcMonthStartMs(now());
-      const persistedSpend = getVirtualKeySpendSince(db, record.id, monthStartMs);
-      const pendingSpend =
-        options?.usageQueue?.getPendingCostForVirtualKey(record.id, monthStartMs) ?? 0;
-      if (persistedSpend + pendingSpend >= record.monthlyBudgetUsd) {
+    const rpmLimit = resolveEffectiveRpmLimit(record);
+    const maxUsdPerDay = resolveEffectiveMaxUsdPerDay(record);
+    const maxUsdPerMonth = resolveEffectiveMaxUsdPerMonth(record);
+
+    const isPost = c.req.method.toUpperCase() === 'POST';
+    const traceEndpoint = isPost ? resolveTraceEndpoint(c.req.path) : null;
+    const isCountTokens = traceEndpoint === '/v1/messages/count_tokens';
+    const shouldCheckBudget = traceEndpoint !== null && !isCountTokens;
+    const shouldCheckRpm = traceEndpoint !== null;
+
+    if (shouldCheckBudget && (maxUsdPerDay !== null || maxUsdPerMonth !== null)) {
+      const budgetResult = budgetGuard.checkBudget(record.id, {
+        maxUsdPerDay,
+        maxUsdPerMonth,
+      });
+      if (!budgetResult.allowed) {
+        const message = formatBudgetExceededMessage(
+          budgetResult.period,
+          budgetResult.spentUsd,
+          budgetResult.limitUsd,
+        );
+        c.header('Retry-After', String(budgetResult.retryAfterSec));
+        c.header('X-Gateway-Budget-Exceeded', budgetResult.period);
+
+        options?.usageQueue?.enqueue({
+          requestId: c.get('requestId') ?? 'guard',
+          virtualKeyId: record.id,
+          requestedModel: 'unknown',
+          resolvedProvider: 'gateway',
+          resolvedModel: 'unknown',
+          credentialLabel: null,
+          isStream: false,
+          statusCode: 429,
+          errorCode: 'budget_exceeded',
+          fallbackCount: 0,
+          latencyMs: 0,
+          ttftMs: null,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          costUsd: 0,
+          source: 'api',
+          traceJson: serializeSafeTrace({
+            endpoint: traceEndpoint,
+            attempts: [],
+            rejectionReason:
+              budgetResult.period === 'daily' ? 'budget_exceeded_daily' : 'budget_exceeded_monthly',
+          }),
+          createdAt: now(),
+        });
+
         return respondError(429, {
-          message: `Virtual key monthly budget exceeded ($${record.monthlyBudgetUsd})`,
-          type: 'rate_limit_error',
-          code: 'monthly_budget_exceeded',
+          message,
+          type: useAnthropicErrors ? 'rate_limit_error' : 'insufficient_quota',
+          code: 'budget_exceeded',
         });
       }
     }
 
-    if (record.rateLimitRpm !== null) {
-      const rateLimit = rateLimiter.consume(record.id, record.rateLimitRpm);
+    if (shouldCheckRpm && rpmLimit !== null) {
+      const rateLimit = rateLimiter.consume(record.id, rpmLimit);
+      c.header('X-RateLimit-Limit-Requests', String(rateLimit.limit));
+      c.header('X-RateLimit-Remaining-Requests', String(rateLimit.remaining));
       if (!rateLimit.allowed) {
         c.header('Retry-After', String(rateLimit.retryAfterSec));
+
+        options?.usageQueue?.enqueue({
+          requestId: c.get('requestId') ?? 'guard',
+          virtualKeyId: record.id,
+          requestedModel: 'unknown',
+          resolvedProvider: 'gateway',
+          resolvedModel: 'unknown',
+          credentialLabel: null,
+          isStream: false,
+          statusCode: 429,
+          errorCode: 'rate_limit_exceeded',
+          fallbackCount: 0,
+          latencyMs: 0,
+          ttftMs: null,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          costUsd: 0,
+          source: 'api',
+          traceJson: serializeSafeTrace({
+            endpoint: traceEndpoint,
+            attempts: [],
+            rejectionReason: 'rate_limit_exceeded',
+          }),
+          createdAt: now(),
+        });
+
         return respondError(429, {
-          message: `Virtual key rate limit exceeded (${record.rateLimitRpm} requests per minute)`,
+          message: `Virtual key rate limit exceeded (${rpmLimit} requests per minute)`,
           type: 'rate_limit_error',
-          code: 'virtual_key_rate_limited',
+          code: 'rate_limit_exceeded',
         });
       }
     }
@@ -224,8 +246,11 @@ export function createVirtualKeyAuthMiddleware(
       name: record.name,
       keyPrefix: record.keyPrefix,
       allowedModels: parseAllowedModels(record.allowedModelsJson),
-      rateLimitRpm: record.rateLimitRpm,
-      monthlyBudgetUsd: record.monthlyBudgetUsd,
+      rpmLimit,
+      maxUsdPerDay,
+      maxUsdPerMonth,
+      rateLimitRpm: rpmLimit,
+      monthlyBudgetUsd: maxUsdPerMonth,
     });
 
     await next();
